@@ -717,7 +717,7 @@ fn is_delete_pending(handle: HANDLE) -> bool {
             std::mem::size_of_val(&info) as u32,
         )
     };
-    success != 0 && info.DeletePending
+    success != 0 && info.DeletePending != 0
 }
 
 // Windows reports discarded notification details as either a zero-byte successful completion or

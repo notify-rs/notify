@@ -2,6 +2,7 @@
 
 ## unreleased
 
+- DEPS: upgrade `windows-sys` to 0.101
 - FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
 
 [#1120]: https://github.com/notify-rs/notify/pull/1120
