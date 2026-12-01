@@ -118,7 +118,7 @@ fn shared_files_preserve_paths_user_data_and_independent_unwatch() {
             assert_eq!(event.paths[0].as_os_str(), first.as_os_str());
         }
 
-        assert!(server.remove_watch(first.clone()));
+        assert!(server.remove_watch(first.clone()).unwrap());
         assert_eq!(server.directories.len(), 1);
         // The pending shared read can still contain changes to the removed subscription.
         std::fs::write(&first, b"unwatched").unwrap();
@@ -127,7 +127,7 @@ fn shared_files_preserve_paths_user_data_and_independent_unwatch() {
             assert_eq!(event.user_data(), Some(2));
             assert_eq!(event.paths, std::slice::from_ref(&second));
         }
-        assert!(server.remove_watch(second.clone()));
+        assert!(server.remove_watch(second.clone()).unwrap());
         assert!(server.watches.is_empty());
         assert!(server.directories.is_empty());
         assert!(server.file_directories.is_empty());
@@ -158,12 +158,12 @@ fn directory_and_file_subscriptions_remain_independent() {
         assert_eq!(server.directories.len(), 2);
         std::fs::write(&file, b"both subscriptions").unwrap();
         receive(&server, &events, &[1, 2]);
-        assert!(server.remove_watch(root.path().to_path_buf()));
+        assert!(server.remove_watch(root.path().to_path_buf()).unwrap());
         std::fs::write(&file, b"only the file").unwrap();
         for event in receive(&server, &events, &[2]) {
             assert_eq!(event.user_data(), Some(2));
         }
-        assert!(server.remove_watch(file));
+        assert!(server.remove_watch(file).unwrap());
         assert!(server.directories.is_empty());
     }
 }
@@ -196,7 +196,7 @@ fn directory_notifications_use_the_configured_separator_style() {
                 assert_eq!(event.kind, EventKind::Create(CreateKind::File));
                 assert_eq!(event.paths[0].as_os_str(), expected.as_os_str());
             }
-            assert!(server.remove_watch(slash_root));
+            assert!(server.remove_watch(slash_root).unwrap());
         }
     }
 }
@@ -230,12 +230,12 @@ fn stale_directory_cleanup_keeps_a_replacement_watch() {
         .unwrap();
     let new_id = server.watches[&first].directory_id;
     assert_ne!(old_id, new_id);
-    server.remove_directory(old_id);
+    server.remove_directory(old_id).unwrap();
     assert_eq!(server.watches.len(), 1);
     assert_eq!(server.file_directories[root.path()], new_id);
     std::fs::write(&first, b"replacement survives").unwrap();
     receive(&server, &events, &[2]);
-    server.remove_watch(first);
+    server.remove_watch(first).unwrap();
 }
 
 #[test]
@@ -362,4 +362,60 @@ fn completed_reads_reuse_the_request_and_buffer() {
         unsafe { WaitForSingleObjectEx(sem.as_raw_handle(), 0, 0) },
         WAIT_OBJECT_0
     );
+}
+
+#[test]
+fn unwatch_fails_when_the_directory_handle_cannot_be_released() {
+    use super::extended_information_tests::target_mut;
+    use crate::ErrorKind;
+    use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    // The fixture's handle is invalid, so `CancelIo` fails, as it does for a directory handle
+    // that something else closed. The server runs on this thread: the read's failed completion
+    // is not delivered before `unwatch_ack` returns.
+    let (mut request, _events, _actions) = request(false);
+    let data = Rc::get_mut(&mut request.data).unwrap();
+    data.id = 7;
+    let path = target_mut(data).watch_path.clone();
+    let (mut server, _server_events) = server(false);
+    server.watches.insert(
+        path.clone(),
+        WatchState {
+            directory_id: 7,
+            recursive_mode: RecursiveMode::Recursive,
+            reported_path: path.clone(),
+        },
+    );
+    server.directories.insert(7, request.data.clone());
+
+    let error = server.unwatch_ack(path.clone()).unwrap_err();
+    assert!(
+        matches!(error.kind, ErrorKind::Io(ref error) if error.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32)),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(error.paths, std::slice::from_ref(&path));
+    // The watch is gone either way; only the report differs.
+    assert!(request.data.stopping.get());
+    assert!(server.watches.is_empty());
+    assert!(server.directories.is_empty());
+    assert!(matches!(
+        server.unwatch_ack(path).unwrap_err().kind,
+        ErrorKind::WatchNotFound
+    ));
+}
+
+#[test]
+fn unwatch_of_a_watched_directory_is_acknowledged() {
+    let root = tempdir().unwrap();
+    let (mut server, _events) = server(false);
+    server
+        .add_watch(
+            WatchPath::new(root.path(), None).unwrap(),
+            true,
+            SeparatorStyle::Backslash,
+        )
+        .unwrap();
+    let path = root.path().to_path_buf();
+    assert_eq!(server.unwatch_ack(path.clone()).unwrap(), path);
+    assert!(server.directories.is_empty());
 }
