@@ -198,23 +198,33 @@ pub(crate) mod recursive {
     }
 
     /// Selects the watches to remove or reset among the `descendants` of a removed root watch.
+    ///
+    /// Unless `remove_recursive`, the user watches among them stay, with what they cover. One
+    /// that the removed watch covered is reset to what the user asked for, unless a recursive
+    /// user watch that stays covers it too.
+    ///
+    /// The `descendants` come in path order, as [`subtree`] yields them.
     pub(crate) fn watch_removal_paths<'a>(
         remove_recursive: bool,
         descendants: impl Iterator<Item = (&'a PathBuf, &'a WatchMetadata)>,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let descendants: Vec<_> = descendants.collect();
-        let preserved_roots = descendants
-            .iter()
-            .filter(|(_, watch)| !remove_recursive && watch.is_user_watch)
-            .map(|(path, watch)| (path.as_path(), watch.user_is_recursive))
-            .collect::<HashMap<_, _>>();
         let mut remove = Vec::new();
         let mut reset = Vec::new();
-        for (candidate, _) in descendants {
-            if preserved_roots.contains_key(candidate.as_path()) {
-                reset.push(candidate.clone());
-            } else if preserved_watch_mode(candidate, &preserved_roots).is_none() {
+        // The recursive user watch that stays and covers the candidates at hand. Its subtree
+        // follows it directly, so the first path outside of it ends its coverage.
+        let mut cover: Option<&Path> = None;
+        for (candidate, watch) in descendants {
+            if cover.is_some_and(|cover| candidate.starts_with(cover)) {
+                continue;
+            }
+            cover = None;
+            if remove_recursive || !watch.is_user_watch {
                 remove.push(candidate.clone());
+            } else {
+                reset.push(candidate.clone());
+                if watch.user_is_recursive {
+                    cover = Some(candidate);
+                }
             }
         }
         (remove, reset)
@@ -346,15 +356,10 @@ pub(crate) mod recursive {
                 remove,
                 ["/root/flat/inherited", "/root/inherited"].map(PathBuf::from)
             );
+            // /root/recursive still covers /root/recursive/flat, which is not reset.
             assert_eq!(
                 reset,
-                [
-                    "/root/flat",
-                    "/root/flat/nested",
-                    "/root/recursive",
-                    "/root/recursive/flat",
-                ]
-                .map(PathBuf::from)
+                ["/root/flat", "/root/flat/nested", "/root/recursive"].map(PathBuf::from)
             );
 
             let (remove, reset) = removal_paths(true);

@@ -2140,6 +2140,26 @@ mod tests {
     }
 
     #[test]
+    fn unwatching_an_outer_watch_keeps_what_a_nested_recursive_watch_covers() {
+        let dir = testdir();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        let flat = inner.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let mut event_loop = test_event_loop().unwrap();
+        for (path, is_recursive) in [(&outer, true), (&inner, true), (&flat, false)] {
+            event_loop
+                .add_watch(WatchPath::new(path, None).unwrap(), is_recursive, true)
+                .unwrap();
+        }
+
+        event_loop.unwatch(outer).unwrap();
+
+        // `inner` still watches the entries that appear below `flat`.
+        assert!(event_loop.watches[&flat].is_recursive);
+    }
+
+    #[test]
     fn unwatching_a_child_keeps_the_recursive_watch_above_it() {
         let tmpdir = testdir();
         let (mut watcher, mut rx) = watcher();
