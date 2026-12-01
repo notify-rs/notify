@@ -6,14 +6,14 @@
 //!
 //! ```toml
 //! [dependencies]
-//! notify-debouncer-mini = "0.8.0-rc.1"
+//! notify-debouncer-mini = "0.8.0"
 //! ```
 //! In case you want to select specific features of notify,
 //! specify notify as dependency explicitly in your dependencies.
 //! Otherwise you can just use the re-export of notify from debouncer-mini.
 //! ```toml
-//! notify-debouncer-mini = "0.8.0-rc.1"
-//! notify = { version = "..", features = [".."] }
+//! notify-debouncer-mini = "0.8.0"
+//! notify = { version = "9.0.0", features = ["serde"] }
 //! ```
 //!
 //! # Examples
@@ -38,6 +38,7 @@
 //!               // Refresh any cached state for all watched paths here.
 //!               println!("Events were missed; rescan all watched paths");
 //!           }
+//!           Ok(_) => {}
 //!           Err(e) => println!("Error {:?}",e),
 //!       }
 //!   }).unwrap();
@@ -82,7 +83,7 @@ use std::{
 pub use notify;
 pub use notify_types::debouncer_mini::{DebouncedEvent, DebouncedEventBatch, DebouncedEventKind};
 
-use notify::{Error, Event, RecommendedWatcher, Watcher};
+use notify::{Error, Event, EventKindMask, RecommendedWatcher, Watcher};
 
 /// The set of requirements for watcher debounce event handling functions.
 ///
@@ -107,6 +108,7 @@ use notify::{Error, Event, RecommendedWatcher, Watcher};
 ///                 // Refresh any cached state for all watched paths here.
 ///                 println!("Events were missed; rescan all watched paths");
 ///             },
+///             Ok(_) => {},
 ///             // errors are immediately reported
 ///             Err(error) => println!("Got error {:?}",error),
 ///         }
@@ -118,14 +120,17 @@ pub trait DebounceEventHandler: Send + 'static {
     fn handle_event(&mut self, event: DebounceEventResult);
 }
 
-/// Config for debouncer-mini
+/// Configuration for the mini debouncer.
+///
+/// The default backend config uses [`EventKindMask::CORE`], which excludes access events.
+///
 /// ```rust
 /// # use std::time::Duration;
 /// use notify_debouncer_mini::Config;
-/// let backend_config = notify::Config::default();
 ///
-/// let config = Config::default().with_timeout(Duration::from_secs(1)).with_batch_mode(true)
-///     .with_notify_config(backend_config);
+/// let config = Config::default()
+///     .with_timeout(Duration::from_secs(1))
+///     .with_batch_mode(false);
 /// ```
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Config {
@@ -139,21 +144,19 @@ impl Default for Config {
         Self {
             timeout: Duration::from_millis(500),
             batch_mode: true,
-            notify_config: notify::Config::default(),
+            notify_config: notify::Config::default().with_event_kinds(EventKindMask::CORE),
         }
     }
 }
 
 impl Config {
-    /// Set timeout
-    ///
-    /// Timeout is the amount of time after which a debounced event is emitted or a continuous event is send, if there still are events incoming for the specific path.
+    /// Sets the timeout for debounced or continuous events (default: 500 ms).
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
-    /// Set batch mode
+    /// Sets batch mode (enabled by default).
     ///
     /// When `batch_mode` is enabled, events may be delayed (at most 2x the specified timeout) and delivered with others.
     /// If disabled, all events are delivered immediately when their debounce timeout is reached.
@@ -162,7 +165,9 @@ impl Config {
         self.batch_mode = batch_mode;
         self
     }
-    /// Set [`notify::Config`] for the backend
+    /// Replace the backend [`notify::Config`], including its event mask.
+    ///
+    /// `notify::Config::default()` enables access events; use [`EventKindMask::CORE`] to exclude them.
     #[must_use]
     pub fn with_notify_config(mut self, notify_config: notify::Config) -> Self {
         self.notify_config = notify_config;
@@ -597,6 +602,7 @@ mod tests {
                         assert!(!received_rescan, "duplicate rescan notification");
                         received_rescan = true;
                     }
+                    batch => panic!("unexpected notification: {batch:?}"),
                 }
             }
 
@@ -677,6 +683,27 @@ mod tests {
         }
 
         panic!("did not receive expected event");
+    }
+
+    /// A handler that reads the changed files must not re-trigger itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_a_file_is_not_reported() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("file.txt");
+        fs::write(&file_path, b"Lorem ipsum").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut debouncer = new_debouncer(Duration::from_millis(50), tx).unwrap();
+        debouncer
+            .watcher()
+            .watch(dir.path(), RecursiveMode::Recursive)
+            .unwrap();
+
+        fs::read(&file_path).unwrap();
+
+        let received = rx.recv_timeout(Duration::from_millis(500));
+        assert!(received.is_err(), "unexpected notification: {received:?}");
     }
 
     #[cfg(feature = "futures")]

@@ -335,8 +335,6 @@ impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
             timeout: Receiver::DEFAULT_TIMEOUT,
-            // Use Config::default() which uses EventKindMask::ALL,
-            // ensuring tests cover all event types including Access events
             watcher_config: Config::default(),
         }
     }
@@ -366,14 +364,10 @@ impl<W: Watcher> TestWatcher<W> {
             match self.watcher.watch(path, recursive_mode) {
                 Ok(()) => return,
                 Err(err) => {
-                    let is_transient_fsevent_start_error = self.kind == WatcherKind::Fsevent
-                        && matches!(
-                            &err.kind,
-                            ErrorKind::Generic(message)
-                            if message == "unable to start FSEvent stream"
-                        );
-
-                    if is_transient_fsevent_start_error && attempt < FSEVENT_WATCH_RETRIES {
+                    if self.kind == WatcherKind::Fsevent
+                        && matches!(err.kind, ErrorKind::WatchStartFailed)
+                        && attempt < FSEVENT_WATCH_RETRIES
+                    {
                         let _ = self.watcher.unwatch(path);
                         let delay_factor = 1u32 << attempt;
                         thread::sleep(FSEVENT_WATCH_RETRY_BASE_DELAY * delay_factor);
@@ -386,6 +380,42 @@ impl<W: Watcher> TestWatcher<W> {
         }
 
         unreachable!("watch() retries must return or panic")
+    }
+}
+
+/// Lowers the soft file descriptor limit of the process until dropped.
+///
+/// The limit is process-wide, so a test that uses this has to run alone.
+#[cfg(unix)]
+pub struct RestoreLimit(libc::rlimit);
+
+#[cfg(unix)]
+impl RestoreLimit {
+    pub fn lower(soft_limit: libc::rlim_t) -> Self {
+        let mut original = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: original points to writable storage for the returned limit.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) },
+            0
+        );
+        let lowered = libc::rlimit {
+            rlim_cur: original.rlim_cur.min(soft_limit),
+            ..original
+        };
+        // SAFETY: only the soft limit of this process is lowered.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+        Self(original)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreLimit {
+    fn drop(&mut self) {
+        // SAFETY: the saved limit was obtained from getrlimit for this process.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) }, 0);
     }
 }
 

@@ -25,7 +25,8 @@ impl WalkFailure {
 // Inotify and kqueue manage recursive watches one directory at a time.
 pub(crate) mod recursive {
     use crate::paths::{WatchPath, reported_path};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
+    use std::ops::Bound;
     use std::path::{Path, PathBuf};
 
     #[derive(Clone, Debug)]
@@ -95,6 +96,15 @@ pub(crate) mod recursive {
     }
 
     impl WatchMetadata {
+        /// Hands the watch of `path` to `root`, the recursive user watch that covers it.
+        pub(crate) fn inherit(&mut self, root: &WatchPath, path: PathBuf) {
+            let path = root.child(path);
+            self.reported_path = path.requested;
+            self.user_data = path.user_data;
+            self.is_user_watch = false;
+            self.user_is_recursive = false;
+        }
+
         pub(crate) fn user_data_for(
             path: &WatchPath,
             is_user_watch: bool,
@@ -174,28 +184,47 @@ pub(crate) mod recursive {
         }
     }
 
-    /// Selects descendant watches to remove or reset after the root watch was removed.
-    /// Only scan unrelated watches once; nested user watches are found in the selected subtree.
+    /// Yields the watched paths at or below `root`.
+    ///
+    /// Paths compare by component, so a directory sorts directly before its subtree and the cost
+    /// depends on the size of the subtree, not the number of watches.
+    pub(crate) fn subtree<'a>(
+        watch_paths: &'a BTreeSet<PathBuf>,
+        root: &'a Path,
+    ) -> impl Iterator<Item = &'a PathBuf> {
+        watch_paths
+            .range::<Path, _>((Bound::Included(root), Bound::Unbounded))
+            .take_while(move |path| path.starts_with(root))
+    }
+
+    /// Selects the watches to remove or reset among the `descendants` of a removed root watch.
+    ///
+    /// Unless `remove_recursive`, the user watches among them stay, with what they cover. One
+    /// that the removed watch covered is reset to what the user asked for, unless a recursive
+    /// user watch that stays covers it too.
+    ///
+    /// The `descendants` come in path order, as [`subtree`] yields them.
     pub(crate) fn watch_removal_paths<'a>(
-        path: &Path,
         remove_recursive: bool,
-        watches: impl Iterator<Item = (&'a PathBuf, &'a WatchMetadata)>,
+        descendants: impl Iterator<Item = (&'a PathBuf, &'a WatchMetadata)>,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let descendants: Vec<_> = watches
-            .filter(|(candidate, _)| candidate.starts_with(path))
-            .collect();
-        let preserved_roots = descendants
-            .iter()
-            .filter(|(_, watch)| !remove_recursive && watch.is_user_watch)
-            .map(|(path, watch)| (path.as_path(), watch.user_is_recursive))
-            .collect::<HashMap<_, _>>();
         let mut remove = Vec::new();
         let mut reset = Vec::new();
-        for (candidate, _) in descendants {
-            if preserved_roots.contains_key(candidate.as_path()) {
-                reset.push(candidate.clone());
-            } else if preserved_watch_mode(candidate, &preserved_roots).is_none() {
+        // The recursive user watch that stays and covers the candidates at hand. Its subtree
+        // follows it directly, so the first path outside of it ends its coverage.
+        let mut cover: Option<&Path> = None;
+        for (candidate, watch) in descendants {
+            if cover.is_some_and(|cover| candidate.starts_with(cover)) {
+                continue;
+            }
+            cover = None;
+            if remove_recursive || !watch.is_user_watch {
                 remove.push(candidate.clone());
+            } else {
+                reset.push(candidate.clone());
+                if watch.user_is_recursive {
+                    cover = Some(candidate);
+                }
             }
         }
         (remove, reset)
@@ -311,29 +340,29 @@ pub(crate) mod recursive {
                     PathBuf::from("/root/recursive/flat/child"),
                     inherited.clone(),
                 ),
-                (PathBuf::from("/root-other/child"), inherited),
+                // Byte order would sort these siblings between /root and its subtree.
+                (PathBuf::from("/root-other/child"), inherited.clone()),
+                (PathBuf::from("/root.d"), inherited),
             ]);
-            let (mut remove, mut reset) =
-                watch_removal_paths(Path::new("/root"), false, watches.iter());
-            remove.sort();
-            reset.sort();
+            let watch_paths: BTreeSet<_> = watches.keys().cloned().collect();
+            let removal_paths = |remove_recursive| {
+                watch_removal_paths(
+                    remove_recursive,
+                    subtree(&watch_paths, Path::new("/root")).map(|path| (path, &watches[path])),
+                )
+            };
+            let (remove, reset) = removal_paths(false);
             assert_eq!(
                 remove,
                 ["/root/flat/inherited", "/root/inherited"].map(PathBuf::from)
             );
+            // /root/recursive still covers /root/recursive/flat, which is not reset.
             assert_eq!(
                 reset,
-                [
-                    "/root/flat",
-                    "/root/flat/nested",
-                    "/root/recursive",
-                    "/root/recursive/flat",
-                ]
-                .map(PathBuf::from)
+                ["/root/flat", "/root/flat/nested", "/root/recursive"].map(PathBuf::from)
             );
 
-            let (mut remove, reset) = watch_removal_paths(Path::new("/root"), true, watches.iter());
-            remove.sort();
+            let (remove, reset) = removal_paths(true);
             assert!(reset.is_empty());
             assert_eq!(
                 remove,

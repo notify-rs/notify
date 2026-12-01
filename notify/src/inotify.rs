@@ -7,13 +7,13 @@
 use super::event::*;
 use super::{
     Config, Error, ErrorKind, EventHandler, PathOp, RecursiveMode, Result, UpdatePathsError,
-    WatchPathConfig, Watcher,
+    WatchPathConfig, WatchedPath, Watcher,
 };
 use crate::paths::{WatchPath, absolute_path, reported_path};
 use crate::walk::{
     WalkFailure,
     recursive::{
-        WalkRoots, WatchMetadata, preserved_watch_roots, recursive_user_watch_ancestor,
+        WalkRoots, WatchMetadata, preserved_watch_roots, recursive_user_watch_ancestor, subtree,
         update_watch_user_data, watch_removal_paths,
     },
 };
@@ -21,7 +21,7 @@ use crate::{BoundSender, Receiver, Sender, bounded, unbounded};
 use inotify as inotify_sys;
 use inotify_sys::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use notify_types::event::EventKindMask;
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
 use std::ffi::OsStr;
 use std::fs::{Metadata, metadata, read_dir, symlink_metadata};
 use std::os::unix::fs::MetadataExt;
@@ -42,21 +42,28 @@ const RESOLUTION_FLAGS: WatchMask = WatchMask::DONT_FOLLOW
 
 /// Convert an EventKindMask to the corresponding inotify WatchMask.
 ///
-/// When `is_recursive` is true, CREATE and MOVED_TO are always included
-/// to enable tracking of newly created subdirectories.
+/// Recursive watches always include CREATE and both move events to track new
+/// subdirectories and remove watches on directories moved out of the tree.
+///
+/// MOVE_SELF is not included: only the path of a user watch requests it, like DELETE_SELF.
+/// The parent of any other watched directory already reports its rename.
 fn event_kind_mask_to_watch_mask(mask: EventKindMask, is_recursive: bool) -> WatchMask {
     let mut watch_mask = WatchMask::empty();
 
     if is_recursive {
-        watch_mask |= WatchMask::CREATE | WatchMask::MOVED_TO;
+        watch_mask |= WatchMask::CREATE | WatchMask::MOVED_FROM | WatchMask::MOVED_TO;
     }
 
     if mask.intersects(EventKindMask::CREATE) {
-        watch_mask |= WatchMask::CREATE | WatchMask::MOVED_TO;
+        watch_mask |= WatchMask::CREATE;
     }
 
     if mask.intersects(EventKindMask::REMOVE) {
-        watch_mask |= WatchMask::DELETE | WatchMask::MOVED_FROM;
+        watch_mask |= WatchMask::DELETE;
+    }
+
+    if mask.intersects(EventKindMask::MODIFY_NAME) {
+        watch_mask |= WatchMask::MOVED_FROM | WatchMask::MOVED_TO;
     }
 
     if mask.intersects(EventKindMask::MODIFY_DATA) {
@@ -68,10 +75,6 @@ fn event_kind_mask_to_watch_mask(mask: EventKindMask, is_recursive: bool) -> Wat
 
     if mask.intersects(EventKindMask::MODIFY_META) {
         watch_mask |= WatchMask::ATTRIB;
-    }
-
-    if mask.intersects(EventKindMask::MODIFY_NAME) {
-        watch_mask |= WatchMask::MOVE_SELF;
     }
 
     if mask.intersects(EventKindMask::ACCESS_OPEN) {
@@ -105,6 +108,9 @@ struct EventLoop {
     event_handler: Box<dyn EventHandler>,
     /// Absolute path -> inotify descriptor and watch metadata.
     watches: HashMap<PathBuf, Watch>,
+    /// The paths in `watches`, ordered so that removing a directory finds the watches below it
+    /// without scanning every watch.
+    watch_paths: BTreeSet<PathBuf>,
     /// Explicit non-dereferenced non-directory watches that recursive walks must skip.
     walk_barriers: HashSet<PathBuf>,
     /// inotify descriptor -> the paths in `watches` that use it, in the order they were added.
@@ -113,6 +119,8 @@ struct EventLoop {
     paths: HashMap<WatchDescriptor, Vec<PathBuf>>,
     /// The sources of the last rename, with the user watch that reports each of them.
     rename_events: Vec<(Option<PathBuf>, Event)>,
+    /// Native events drained during registration, delivered after the watch reply.
+    pending_events: Vec<inotify_sys::EventOwned>,
     follow_links: bool,
     event_kind_mask: EventKindMask,
 }
@@ -145,7 +153,7 @@ enum EventLoopMsg {
         Vec<(PathOp, Result<PathBuf>)>,
         Sender<std::result::Result<(), UpdatePathsError>>,
     ),
-    GetWatchedPaths(Sender<Vec<(PathBuf, RecursiveMode)>>),
+    GetWatchedPaths(Sender<Vec<WatchedPath>>),
     Shutdown,
     Configure(Config, BoundSender<Result<bool>>),
 }
@@ -156,6 +164,17 @@ fn watch_metadata(path: &Path, dereference: bool) -> std::io::Result<Metadata> {
         metadata(path)
     } else {
         symlink_metadata(path)
+    }
+}
+
+fn read_available_events<'a>(
+    inotify: &mut Inotify,
+    buffer: &'a mut [u8],
+) -> std::io::Result<Option<inotify_sys::Events<'a>>> {
+    match inotify.read_events(buffer) {
+        Ok(events) => Ok(Some(events)),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -274,16 +293,13 @@ fn event_targets(
         .map(|(index, watched_path)| {
             let watch = &watches[watched_path];
             let user_watch = user_watches.get(index).copied().flatten();
-            // The configured event kinds set most of the mask of each path. Only a recursive path
-            // requests `IN_MOVED_TO` when the event kinds lack `CREATE`, and only the path of a
-            // user watch requests `IN_DELETE_SELF`. The kernel can send an event that only another
-            // path of the descriptor requested, so each path checks its own mask before it reports
-            // `IN_MOVED_TO` or `IN_DELETE_SELF`. The masks also differ in `IN_CREATE` and
-            // `IN_MOVE_SELF` when the event kinds lack `CREATE` or `MODIFY_NAME`. The event kinds
-            // then filter out the `Create` and `Modify(Name)` events.
+            // Only user watch roots request DELETE_SELF and MOVE_SELF. A shared descriptor
+            // can receive events requested by another path, so check this path's own mask.
+            // Recursive paths also request CREATE and move events for bookkeeping; the
+            // configured event kinds filter those before delivery.
             let reported = (watched_paths.len() == 1 || reporters[&user_watch] == index)
                 && EventMask::from_bits_truncate(watch.watch_mask.bits())
-                    .contains(event.mask & (EventMask::MOVED_TO | EventMask::DELETE_SELF));
+                    .contains(event.mask & (EventMask::DELETE_SELF | EventMask::MOVE_SELF));
             let path = match event.name {
                 Some(name) => watched_path.join(name),
                 None => watched_path.clone(),
@@ -392,9 +408,11 @@ impl EventLoop {
             inotify: Some(inotify),
             event_handler,
             watches: HashMap::new(),
+            watch_paths: BTreeSet::new(),
             walk_barriers: HashSet::new(),
             paths: HashMap::new(),
             rename_events: Vec::new(),
+            pending_events: Vec::new(),
             follow_links: config.follow_symlinks(),
             event_kind_mask: config.event_kinds(),
         };
@@ -402,15 +420,21 @@ impl EventLoop {
     }
 
     // Run the event loop.
-    pub fn run(self) {
-        let _ = thread::Builder::new()
+    pub fn run(self) -> Result<()> {
+        thread::Builder::new()
             .name("notify-rs inotify loop".to_string())
-            .spawn(|| self.event_loop_thread());
+            .spawn(|| self.event_loop_thread())?;
+        Ok(())
     }
 
     fn event_loop_thread(mut self) {
         let mut events = mio::Events::with_capacity(16);
         loop {
+            // A registration may have emptied the kernel queue. Process its buffered events
+            // before polling, even if there is no longer a readable notification.
+            while !self.pending_events.is_empty() {
+                self.handle_inotify();
+            }
             // Wait for something to happen.
             match self.poll.poll(&mut events, None) {
                 Err(ref e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {
@@ -455,7 +479,7 @@ impl EventLoop {
                     let _ = tx.send(self.add_watch(path, config, true, /*report_created*/ false));
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
-                    let _ = tx.send(self.remove_watch(path, false));
+                    let _ = tx.send(self.unwatch(path));
                 }
                 EventLoopMsg::UpdatePaths(ops, tx) => {
                     // Buffer events so a bounded handler cannot block the batch reply.
@@ -477,9 +501,7 @@ impl EventLoop {
                                 /*watch_self*/ true,
                                 /*report_created*/ false,
                             ),
-                            PathOp::Unwatch(_) => {
-                                self.remove_watch(absolute, /*remove_recursive*/ false)
-                            }
+                            PathOp::Unwatch(_) => self.unwatch(absolute),
                         });
                         if let Err(source) = operation {
                             result = Err(UpdatePathsError {
@@ -508,7 +530,7 @@ impl EventLoop {
                             .iter()
                             .filter(|(_path, watch)| watch.metadata.is_user_watch)
                             .map(|(_path, watch)| {
-                                (
+                                WatchedPath::new(
                                     watch.metadata.reported_path.clone(),
                                     if watch.metadata.user_is_recursive {
                                         RecursiveMode::Recursive
@@ -544,15 +566,24 @@ impl EventLoop {
         let mut add_watches = Vec::new();
         let mut remove_watches = BTreeMap::new();
         let mut moved_paths = HashSet::new();
+        let mut pending_events = std::mem::take(&mut self.pending_events);
 
         if let Some(ref mut inotify) = self.inotify {
             let mut buffer = [0; 1024];
             // Read all buffers available.
             loop {
-                match inotify.read_events(&mut buffer) {
+                match read_available_events(inotify, &mut buffer) {
                     Ok(events) => {
+                        let buffered_events = std::mem::take(&mut pending_events);
+                        let buffered_events =
+                            buffered_events.iter().map(|event| inotify_sys::Event {
+                                wd: event.wd.clone(),
+                                mask: event.mask,
+                                cookie: event.cookie,
+                                name: event.name.as_deref(),
+                            });
                         let mut num_events = 0;
-                        for event in events {
+                        for event in buffered_events.chain(events.into_iter().flatten()) {
                             log::trace!("inotify event: {event:?}");
 
                             num_events += 1;
@@ -843,12 +874,10 @@ impl EventLoop {
                             break;
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // No events read. Break out.
-                        break;
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
                         self.event_handler.handle_event(Err(Error::io(e)));
+                        break;
                     }
                 }
             }
@@ -857,14 +886,14 @@ impl EventLoop {
         // Moving a directory can leave dangling aliases of any of its descendants. Check all
         // shared descriptors with a path in a moved subtree. Unshared paths in those subtrees
         // are already covered by the recursive removals below.
-        // Aliases can lie outside the moved subtree, so each batch with moves scans the descriptor
-        // map and checks shared paths' ancestors. Batches without moves skip this work entirely.
-        if !moved_paths.is_empty() {
-            for paths in self.paths.values().filter(|paths| paths.len() > 1) {
-                if !paths.iter().any(|path| {
-                    path.ancestors()
-                        .any(|ancestor| moved_paths.contains(ancestor))
-                }) {
+        // Find descriptors through the affected subtrees, then check their aliases even when
+        // those aliases lie outside the moved subtrees. Check each shared descriptor once.
+        let mut checked_descriptors = HashSet::new();
+        for moved in &moved_paths {
+            for path in subtree(&self.watch_paths, moved) {
+                let descriptor = &self.watches[path].watch_descriptor;
+                let paths = &self.paths[descriptor];
+                if paths.len() == 1 || !checked_descriptors.insert(descriptor) {
                     continue;
                 }
                 for path in paths {
@@ -914,6 +943,27 @@ impl EventLoop {
         }
     }
 
+    /// Keep recursive registration from overflowing the kernel queue with its own access
+    /// events. Buffer native events without calling a possibly bounded user handler or
+    /// changing the watches while their directory walk is in progress.
+    fn buffer_inotify_events(&mut self) -> Result<()> {
+        if let Some(inotify) = self.inotify.as_mut() {
+            let mut buffer = [0; 4096];
+            loop {
+                match read_available_events(inotify, &mut buffer) {
+                    Ok(Some(events)) => {
+                        self.pending_events
+                            .extend(events.map(|event| event.to_owned()));
+                    }
+                    Ok(None) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(Error::io(err)),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn add_watch(
         &mut self,
         path: WatchPath,
@@ -954,7 +1004,20 @@ impl EventLoop {
                     && watch.metadata.reported_path == path.requested
                     && watch.dereference == dereference
                 {
-                    if watch.metadata.user_data != path.user_data {
+                    // The same request again keeps the watches it finds in place. Adding the root
+                    // again returns its descriptor, unless the path now names another inode, as
+                    // it does after a log rotation. The walk below then adds the directories
+                    // that an earlier walk could not watch.
+                    let descriptor = watch.watch_descriptor.clone();
+                    let user_data_changed = watch.metadata.user_data != path.user_data;
+                    self.add_single_watch(path.clone(), requested_is_recursive, dereference, true)?;
+                    if !requested_is_recursive {
+                        return Ok(());
+                    }
+                    if self.watches[&path.absolute].watch_descriptor != descriptor {
+                        // The watches below the root still observe the tree of the old inode.
+                        self.remove_watch(path.absolute.clone(), false)?;
+                    } else if user_data_changed {
                         let preserved_roots = preserved_watch_roots(
                             &path.absolute,
                             false,
@@ -972,39 +1035,28 @@ impl EventLoop {
                                 .map(|(path, watch)| (path, &mut watch.metadata)),
                         );
                     }
-                    return Ok(());
-                }
+                } else {
+                    // Rewatching an explicit user watch replaces its requested mode and reported
+                    // path instead of merging with the previous metadata. If the current entry
+                    // also carries recursive coverage from an ancestor, remember that ancestor
+                    // before removal so we can rebuild that inherited coverage below.
+                    let inherited_recursive_root =
+                        if !requested_is_recursive && path_is_dir && watch.metadata.is_recursive {
+                            recursive_user_watch_ancestor(&path.absolute, |ancestor| {
+                                self.watches.get(ancestor).map(|watch| &watch.metadata)
+                            })
+                        } else {
+                            None
+                        };
+                    let replaced_path = path.absolute.clone();
+                    self.remove_watch(replaced_path.clone(), false)?;
 
-                // Rewatching an explicit user watch replaces its requested mode and reported path
-                // instead of merging with the previous metadata. If the current entry also carries
-                // recursive coverage from an ancestor, remember that ancestor before removal so we
-                // can rebuild that inherited coverage below.
-                let inherited_recursive_root =
-                    if !requested_is_recursive && path_is_dir && watch.metadata.is_recursive {
-                        recursive_user_watch_ancestor(&path.absolute, |ancestor| {
-                            self.watches.get(ancestor).map(|watch| &watch.metadata)
-                        })
-                    } else {
-                        None
-                    };
-                let replaced_path = path.absolute.clone();
-                self.remove_watch(replaced_path.clone(), false)?;
-
-                if let Some(root) = inherited_recursive_root {
-                    // Removing a directory watch removes its recursively inherited children too.
-                    // Re-add them as non-user watches so the ancestor recursive watch still covers
-                    // this subtree after the user watch is replaced.
-                    let barriers = self.walk_barriers.clone();
-                    let entries = walk_dirs(
-                        replaced_path.clone(),
-                        root.clone(),
-                        self.follow_links,
-                        &barriers,
-                        walked_ancestors(&replaced_path, &self.watches),
-                    );
-                    self.add_watches_for_paths(
-                        root, entries, true, true, false, /*report_created*/ false,
-                    )?;
+                    if let Some(root) = inherited_recursive_root {
+                        // Removing a directory watch removes its recursively inherited children
+                        // too. Re-add them as non-user watches so the ancestor recursive watch
+                        // still covers this subtree after the user watch is replaced.
+                        self.add_inherited_watches(replaced_path, root)?;
+                    }
                 }
             } else if self.watches.get(&path.absolute).is_some_and(|watch| {
                 !dereference && !path_is_dir && watch.is_dir && watch.metadata.is_recursive
@@ -1044,6 +1096,21 @@ impl EventLoop {
             dereference,
             watch_self,
             report_created,
+        )
+    }
+
+    /// Watches the directories at and below `path` for `root`, the recursive user watch above it.
+    fn add_inherited_watches(&mut self, path: PathBuf, root: WatchPath) -> Result<()> {
+        let barriers = self.walk_barriers.clone();
+        let entries = walk_dirs(
+            path.clone(),
+            root.clone(),
+            self.follow_links,
+            &barriers,
+            walked_ancestors(&path, &self.watches),
+        );
+        self.add_watches_for_paths(
+            root, entries, true, true, false, /*report_created*/ false,
         )
     }
 
@@ -1122,6 +1189,9 @@ impl EventLoop {
                 }
             }
             watch_self = false;
+            if (index + 1) % 1024 == 0 {
+                self.buffer_inotify_events()?;
+            }
         }
 
         Ok(())
@@ -1247,6 +1317,96 @@ impl EventLoop {
         }
     }
 
+    /// Removes the user watch of `path`.
+    ///
+    /// A recursive watch above `path` covers it again, as it did before the user watched `path`.
+    fn unwatch(&mut self, path: PathBuf) -> Result<()> {
+        let Some(watch) = self
+            .watches
+            .get(&path)
+            .filter(|watch| watch.metadata.is_user_watch)
+        else {
+            // A watch that a recursive walk added is part of the recursive watch above it.
+            return Err(Error::watch_not_found().add_path(path));
+        };
+        let is_walked = watch.metadata.is_recursive;
+        // The walk of a recursive watch enters a directory, and a link to a directory only when
+        // the watcher follows links. Anything else has no watch of its own in a recursive watch.
+        let is_entered = if watch.is_dir {
+            self.follow_links
+                || !watch.dereference
+                || !symlink_metadata(&path).is_ok_and(|metadata| metadata.is_symlink())
+        } else {
+            // A watch that resolved its path found no directory there.
+            !watch.dereference
+                && self.follow_links
+                && metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+        };
+        // A recursive watch covers `path` when it watches the parent, as it does for a new entry.
+        let root = path
+            .parent()
+            .filter(|_| is_entered)
+            .and_then(|parent| self.watches.get(parent))
+            .filter(|parent| parent.metadata.is_recursive)
+            .and_then(|_| {
+                recursive_user_watch_ancestor(&path, |ancestor| {
+                    self.watches.get(ancestor).map(|watch| &watch.metadata)
+                })
+            });
+        let Some(root) = root else {
+            return self.remove_watch(path, false);
+        };
+        if !is_walked {
+            // Nothing at `path` belongs to the recursive watch yet, so its walk continues here.
+            self.remove_watch(path.clone(), false)?;
+            if let Err(err) = self.add_inherited_watches(path, root) {
+                // The user watch is gone. The error concerns the recursive watch above it.
+                self.event_handler.handle_event(Err(err));
+            }
+            return Ok(());
+        }
+
+        let (owned, _) = watch_removal_paths(
+            false,
+            subtree(&self.watch_paths, &path)
+                .filter(|below| **below != path)
+                .map(|below| (below, &self.watches[below].metadata)),
+        );
+        // The walk of `path` followed the links to the directories above it. To the walk of the
+        // recursive watch, which passes through those directories, such a link is a loop. A link
+        // shares the descriptor of the directory that it leads to.
+        let above: HashSet<_> = walked_ancestors(&path, &self.watches)
+            .iter()
+            .map(|dir| &self.watches[dir].watch_descriptor)
+            .collect();
+        let loops: Vec<_> = owned
+            .iter()
+            .chain([&path])
+            .filter(|link| {
+                above.contains(&self.watches[*link].watch_descriptor)
+                    && symlink_metadata(link).is_ok_and(|metadata| metadata.is_symlink())
+            })
+            .cloned()
+            .collect();
+        for link in loops {
+            if self.watches.contains_key(&link) {
+                self.remove_watch(link, false)?;
+            }
+        }
+        // The remaining descriptors stay, because adding them again can fail, and only what they
+        // report changes.
+        for owned in owned.into_iter().chain([path]) {
+            if let Some(watch) = self.watches.get_mut(&owned) {
+                // Only the path of a user watch reports its own removal and rename.
+                watch
+                    .watch_mask
+                    .remove(WatchMask::DELETE_SELF | WatchMask::MOVE_SELF);
+                watch.metadata.inherit(&root, owned);
+            }
+        }
+        Ok(())
+    }
+
     fn remove_watch(&mut self, path: PathBuf, remove_recursive: bool) -> Result<()> {
         let watch = self
             .remove_watch_entries([path.clone()])
@@ -1257,11 +1417,8 @@ impl EventLoop {
         let mut removed_descriptors = vec![watch.watch_descriptor];
         if watch.metadata.is_recursive || remove_recursive {
             let (remove_list, reset_list) = watch_removal_paths(
-                &path,
                 remove_recursive,
-                self.watches
-                    .iter()
-                    .map(|(path, watch)| (path, &watch.metadata)),
+                subtree(&self.watch_paths, &path).map(|path| (path, &self.watches[path].metadata)),
             );
             removed_descriptors.extend(
                 self.remove_watch_entries(remove_list)
@@ -1310,11 +1467,9 @@ impl EventLoop {
             Some(watch) => {
                 if watch.metadata.is_recursive || remove_recursive {
                     let (remove_list, reset_list) = watch_removal_paths(
-                        &path,
                         remove_recursive,
-                        self.watches
-                            .iter()
-                            .map(|(path, watch)| (path, &watch.metadata)),
+                        subtree(&self.watch_paths, &path)
+                            .map(|path| (path, &self.watches[path].metadata)),
                     );
                     let removed_descriptors: Vec<_> = self
                         .remove_watch_entries(remove_list)
@@ -1338,18 +1493,26 @@ impl EventLoop {
         Ok(())
     }
 
-    /// Inserts the watch of `path`, making it the last path of its descriptor even on re-add.
+    /// Inserts the watch of `path`, making it the last path of its descriptor.
+    ///
+    /// A path that is added again keeps its place if its descriptor did not change. Moving it
+    /// would scan the paths of the descriptor, and a walk that adds thousands of links to one
+    /// directory again would take quadratic time.
     fn insert_watch(&mut self, path: PathBuf, watch: Watch) {
         let is_barrier = watch.is_walk_barrier();
         let descriptor = watch.watch_descriptor.clone();
-        if let Some(previous) = self.watches.insert(path.clone(), watch) {
-            if !is_barrier {
-                self.walk_barriers.remove(&path);
-            }
-            self.forget_paths([(previous.watch_descriptor, path.clone())]);
-        }
+        let previous = self.watches.insert(path.clone(), watch);
         if is_barrier {
             self.walk_barriers.insert(path.clone());
+        } else if previous.is_some() {
+            self.walk_barriers.remove(&path);
+        }
+        match previous {
+            Some(previous) if previous.watch_descriptor == descriptor => return,
+            Some(previous) => self.forget_paths([(previous.watch_descriptor, path.clone())]),
+            None => {
+                self.watch_paths.insert(path.clone());
+            }
         }
         // Most descriptors have one path, and `Vec::push` reserves room for four.
         self.paths
@@ -1367,6 +1530,7 @@ impl EventLoop {
         let mut forgotten = Vec::new();
         for path in paths {
             if let Some(watch) = self.watches.remove(&path) {
+                self.watch_paths.remove(&path);
                 if watch.is_walk_barrier() {
                     self.walk_barriers.remove(&path);
                 }
@@ -1375,6 +1539,7 @@ impl EventLoop {
             }
         }
         self.forget_paths(forgotten);
+        debug_assert_eq!(self.watch_paths.len(), self.watches.len());
         removed
     }
 
@@ -1434,6 +1599,7 @@ impl EventLoop {
                     .map_err(|e| Error::io(e).add_path(paths[0].clone()))?;
             }
             self.watches.clear();
+            self.watch_paths.clear();
             self.walk_barriers.clear();
             self.paths.clear();
         }
@@ -1475,7 +1641,8 @@ fn walk_dirs(
                     if barriers.contains(&path.absolute) {
                         continue;
                     }
-                    // Recheck descendant types after enumeration; the walk root is always followed.
+                    // Recheck descendant types after enumeration. The root that a user asked
+                    // for is always followed; a root below a recursive watch is one of its entries.
                     let mut metadata = match symlink_metadata(&path.absolute) {
                         Ok(metadata) => metadata,
                         Err(err) => {
@@ -1486,7 +1653,7 @@ fn walk_dirs(
                         }
                     };
                     let is_symlink = metadata.file_type().is_symlink();
-                    if is_symlink && (follow_links || ancestors.is_empty()) {
+                    if is_symlink && (follow_links || (ancestors.is_empty() && above.is_empty())) {
                         metadata = match std::fs::metadata(&path.absolute) {
                             Ok(metadata) => metadata,
                             Err(err) => {
@@ -1583,7 +1750,7 @@ impl INotifyWatcher {
         let event_loop = EventLoop::new(inotify, event_handler, config)?;
         let channel = event_loop.event_loop_tx.clone();
         let waker = event_loop.event_loop_waker.clone();
-        event_loop.run();
+        event_loop.run()?;
         Ok(INotifyWatcher { channel, waker })
     }
 
@@ -1607,7 +1774,7 @@ impl INotifyWatcher {
         rx.recv().map_err(Error::from)?
     }
 
-    fn watched_paths_inner(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths_inner(&self) -> Result<Vec<WatchedPath>> {
         let (tx, rx) = unbounded();
         self.channel.send(EventLoopMsg::GetWatchedPaths(tx))?;
         self.waker.wake()?;
@@ -1675,7 +1842,7 @@ impl Watcher for INotifyWatcher {
         rx.recv()?
     }
 
-    fn watched_paths(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths(&self) -> Result<Vec<WatchedPath>> {
         self.watched_paths_inner()
     }
 
@@ -1704,7 +1871,7 @@ mod tests {
     use super::inotify_sys::WatchMask;
     use super::{
         Config, Error, ErrorKind, Event, EventKind, EventLoop, INotifyWatcher, RecursiveMode,
-        Result, WatchPath, WatchPathConfig, Watcher,
+        Result, WatchPath, WatchPathConfig, WatchedPath, Watcher,
     };
     use notify_types::event::{
         CreateKind, DataChange, EventKindMask, ModifyKind, RemoveKind, RenameMode,
@@ -1918,8 +2085,6 @@ mod tests {
             )
             .unwrap();
         let descriptors = event_loop.paths.clone();
-        // A rewalk would discover this entry. A metadata update must leave registrations alone.
-        std::fs::create_dir(root.join("pending")).unwrap();
         for value in [Some(42), None] {
             event_loop
                 .add_watch(
@@ -2822,7 +2987,8 @@ mod tests {
         assert_eq!(folders.len(), 2, "{folders:?}");
         assert_eq!(folders[1], folders[0].join("nested"));
 
-        // `IN_MOVE_SELF` reports the move of the directory itself, without a tracker.
+        // A directory below the watch root does not request `IN_MOVE_SELF`. Its parent reports
+        // the rename, so no `From` event without a tracker follows.
         std::fs::rename(root.join("real"), root.join("moved")).unwrap();
         let moved: Vec<_> = drain_events(&mut event_loop, &rx)
             .into_iter()
@@ -2833,7 +2999,7 @@ mod tests {
                 ) && event.tracker().is_none()
             })
             .collect();
-        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(moved.is_empty(), "{moved:?}");
 
         // `link` still points to `real`, which no longer exists.
         std::fs::write(root.join("moved").join("file"), b"content").unwrap();
@@ -2846,11 +3012,10 @@ mod tests {
     }
 
     #[test]
-    fn a_path_without_moved_to_does_not_report_a_rename_into_a_shared_directory() {
+    fn name_only_mask_reports_renames_for_each_watch_of_a_shared_directory() {
         let (_tmp, outer, shared) = outer_with_a_link_to_shared();
         std::fs::write(shared.join("from"), b"content").unwrap();
-        // Without `EventKindMask::CREATE`, only the recursive walk of `outer` requests
-        // `IN_MOVED_TO` for `shared`.
+        // MODIFY_NAME requests both move events for recursive and non-recursive paths.
         let (tx, rx) = mpsc::channel();
         let inotify = super::inotify_sys::Inotify::init().unwrap();
         let config = Config::default().with_event_kinds(EventKindMask::MODIFY_NAME);
@@ -2864,7 +3029,7 @@ mod tests {
             .filter(|event| event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::To)))
             .flat_map(|event| event.paths)
             .collect();
-        assert_eq!(renamed, [outer.join("link").join("to")]);
+        assert_eq!(renamed, [shared.join("to"), outer.join("link").join("to")]);
     }
 
     #[test]
@@ -2882,6 +3047,23 @@ mod tests {
             .flat_map(|event| event.paths)
             .collect();
         assert_eq!(removed, [shared]);
+    }
+
+    #[test]
+    fn a_path_without_move_self_does_not_report_the_move_of_a_shared_directory() {
+        let (tmp, outer, shared) = outer_with_a_link_to_shared();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        // Only the user watch on `shared` requests `IN_MOVE_SELF`.
+        watch(&mut event_loop, &outer, recursive_watch());
+        watch(&mut event_loop, &shared, non_recursive_watch());
+
+        std::fs::rename(&shared, tmp.path().join("moved")).unwrap();
+        let moved: Vec<_> = drain_events(&mut event_loop, &rx)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(moved, [shared]);
     }
 
     #[test]
@@ -3267,6 +3449,137 @@ mod tests {
         assert!(!event_loop.watches.contains_key(&child));
     }
 
+    /// Log rotation: the watch has to follow the path, not stay on the renamed file.
+    #[test]
+    fn rewatching_a_replaced_file_watches_the_new_file() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let log = tmpdir.path().join("app.log");
+        let rotated = tmpdir.path().join("app.log.1");
+        std::fs::write(&log, b"old").unwrap();
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        let watch = |event_loop: &mut EventLoop| {
+            event_loop
+                .add_watch(
+                    WatchPath::new(&log, None).unwrap(),
+                    non_recursive_watch(),
+                    true,
+                    false,
+                )
+                .unwrap();
+        };
+        watch(&mut event_loop);
+        std::fs::rename(&log, &rotated).unwrap();
+        std::fs::write(&log, b"new").unwrap();
+        watch(&mut event_loop);
+        assert_eq!(event_loop.paths.len(), 1);
+        event_loop.handle_inotify();
+        rx.try_iter().for_each(drop);
+
+        std::fs::write(&rotated, b"rotated").unwrap();
+        event_loop.handle_inotify();
+        assert_eq!(rx.try_iter().count(), 0);
+
+        std::fs::write(&log, b"current").unwrap();
+        event_loop.handle_inotify();
+        assert!(
+            rx.try_iter()
+                .map(Result::unwrap)
+                .any(|event| event.kind.is_modify() && event.paths == [log.clone()])
+        );
+    }
+
+    #[test]
+    fn rewatching_a_replaced_directory_drops_the_watches_of_the_old_tree() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let logs = tmpdir.path().join("logs");
+        std::fs::create_dir_all(logs.join("old")).unwrap();
+
+        let mut event_loop = test_event_loop();
+        let watch = |event_loop: &mut EventLoop| {
+            event_loop
+                .add_watch(
+                    WatchPath::new(&logs, None).unwrap(),
+                    recursive_watch(),
+                    true,
+                    false,
+                )
+                .unwrap();
+        };
+        watch(&mut event_loop);
+        std::fs::rename(&logs, tmpdir.path().join("logs.1")).unwrap();
+        std::fs::create_dir_all(logs.join("new")).unwrap();
+        watch(&mut event_loop);
+
+        let mut watched: Vec<_> = event_loop.watches.keys().cloned().collect();
+        watched.sort();
+        assert_eq!(watched, [logs.clone(), logs.join("new")]);
+        assert_eq!(event_loop.paths.len(), 2);
+    }
+
+    /// A walk reports the directories it could not watch and carries on, so watching the same
+    /// path again is how the caller retries them.
+    #[test]
+    fn rewatching_adds_the_directories_an_earlier_walk_could_not_watch() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path().to_path_buf();
+        let locked = root.join("locked");
+        if !unwatchable_dir(&locked) {
+            return; // running as root, which can watch a directory it cannot read
+        }
+
+        let mut event_loop = test_event_loop();
+        let watch = |event_loop: &mut EventLoop| {
+            event_loop
+                .add_watch(
+                    WatchPath::new(&root, None).unwrap(),
+                    recursive_watch(),
+                    true,
+                    false,
+                )
+                .unwrap();
+        };
+        watch(&mut event_loop);
+        assert!(!event_loop.watches.contains_key(&locked));
+        let root_descriptor = event_loop.watches[&root].watch_descriptor.clone();
+
+        make_readable(&locked);
+        std::fs::create_dir(locked.join("inner")).unwrap();
+        watch(&mut event_loop);
+
+        assert!(event_loop.watches.contains_key(&locked));
+        assert!(event_loop.watches.contains_key(&locked.join("inner")));
+        assert_eq!(event_loop.watches[&root].watch_descriptor, root_descriptor);
+    }
+
+    /// Moving a path that is added again to the end of the paths of its descriptor would scan
+    /// them, which takes quadratic time for thousands of links to one directory.
+    #[test]
+    fn rewatching_a_link_keeps_its_place_among_the_paths_of_its_descriptor() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let target = tmpdir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let links = ["first", "second"].map(|name| tmpdir.path().join(name));
+        for link in &links {
+            std::os::unix::fs::symlink(&target, link).unwrap();
+        }
+
+        let mut event_loop = test_event_loop();
+        for link in links.iter().chain(&links[..1]) {
+            event_loop
+                .add_watch(
+                    WatchPath::new(link, None).unwrap(),
+                    non_recursive_watch(),
+                    true,
+                    false,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(event_loop.paths.len(), 1);
+        assert_eq!(event_loop.paths.values().next().unwrap(), &links);
+    }
+
     #[test]
     fn rewatching_child_preserves_recursive_parent_state() {
         let tmpdir = tempfile::tempdir().unwrap();
@@ -3320,6 +3633,240 @@ mod tests {
 
         event_loop.handle_inotify();
         assert!(rx.try_iter().all(|event| !event.unwrap().kind.is_create()));
+    }
+
+    #[test]
+    fn unwatching_a_child_restores_the_watches_of_the_recursive_watch_above_it() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path().to_path_buf();
+        let child = root.join("child");
+        let grandchild = child.join("grandchild");
+        let nested = grandchild.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let mut event_loop = test_event_loop();
+        let mut watch = |path: &Path, reported: &str, user_data| {
+            event_loop
+                .add_watch(
+                    WatchPath::from_parts(path.to_path_buf(), reported.into(), Some(user_data)),
+                    recursive_watch(),
+                    true,
+                    false,
+                )
+                .expect("watch recursively");
+        };
+        watch(&root, "reported-root", 1);
+        watch(&child, "reported-child", 2);
+        watch(&nested, "reported-nested", 3);
+
+        event_loop.unwatch(child.clone()).expect("unwatch child");
+
+        let watch = |path: &Path| {
+            let metadata = &event_loop.watches[path].metadata;
+            assert!(metadata.is_recursive);
+            (
+                metadata.is_user_watch,
+                metadata.reported_path.clone(),
+                metadata.user_data,
+            )
+        };
+        assert_eq!(
+            watch(&child),
+            (false, PathBuf::from("reported-root/child"), Some(1))
+        );
+        assert_eq!(
+            watch(&grandchild),
+            (
+                false,
+                PathBuf::from("reported-root/child/grandchild"),
+                Some(1)
+            )
+        );
+        // A watch of the user below the unwatched path stays as the user asked for it.
+        assert_eq!(
+            watch(&nested),
+            (true, PathBuf::from("reported-nested"), Some(3))
+        );
+    }
+
+    #[test]
+    fn unwatching_an_outer_watch_keeps_what_a_nested_recursive_watch_covers() {
+        for outer_first in [true, false] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let outer = tmpdir.path().join("outer");
+            let inner = outer.join("inner");
+            let flat = inner.join("flat");
+            std::fs::create_dir_all(&flat).unwrap();
+
+            let (mut event_loop, rx) = test_event_loop_with_events();
+            if outer_first {
+                watch(&mut event_loop, &outer, recursive_watch());
+            }
+            watch(&mut event_loop, &inner, recursive_watch());
+            watch(&mut event_loop, &flat, non_recursive_watch());
+            if !outer_first {
+                watch(&mut event_loop, &outer, recursive_watch());
+            }
+            event_loop.unwatch(outer).expect("unwatch outer");
+
+            // `inner` still watches the directories that appear below `flat`.
+            let new = flat.join("new");
+            std::fs::create_dir(&new).unwrap();
+            event_loop.handle_inotify();
+            assert!(event_loop.watches.contains_key(&new));
+            let file = new.join("file");
+            std::fs::write(&file, "").unwrap();
+            event_loop.handle_inotify();
+            let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.kind.is_create() && event.paths == [file.clone()]),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// Nothing below a locked directory can be examined or watched again.
+    #[test]
+    fn unwatching_a_child_keeps_the_descriptors_of_the_recursive_watch_above_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for follow_links in [false, true] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let root = tmpdir.path().to_path_buf();
+            let locked = root.join("locked");
+            let child = locked.join("child");
+            let grandchild = child.join("grandchild");
+            std::fs::create_dir_all(&grandchild).unwrap();
+
+            let (mut event_loop, rx) = test_event_loop_with_events();
+            event_loop.follow_links = follow_links;
+            for path in [&root, &child] {
+                event_loop
+                    .add_watch(
+                        WatchPath::new(path, None).unwrap(),
+                        recursive_watch(),
+                        true,
+                        false,
+                    )
+                    .expect("watch recursively");
+            }
+            let descriptors = |event_loop: &EventLoop| {
+                [&child, &grandchild].map(|path| event_loop.watches[path].watch_descriptor.clone())
+            };
+            let before = descriptors(&event_loop);
+
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let result = event_loop.unwatch(child.clone());
+            make_readable(&locked);
+            result.expect("unwatch child");
+
+            assert_eq!(descriptors(&event_loop), before);
+            let file = grandchild.join("file");
+            std::fs::write(&file, "").unwrap();
+            event_loop.handle_inotify();
+            let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+            let created = Event::new(EventKind::Create(CreateKind::File)).add_path(file);
+            assert!(events.contains(&created), "{events:?}");
+
+            // The child is no longer the path of a user watch, so only its parent reports its
+            // removal.
+            std::fs::remove_dir_all(&child).unwrap();
+            event_loop.handle_inotify();
+            let removed = Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(child);
+            let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+            assert_eq!(
+                events.iter().filter(|event| **event == removed).count(),
+                1,
+                "{events:?}"
+            );
+        }
+    }
+
+    /// The walk of the root reports the link back to the root as a loop. The walk of the child
+    /// can follow it, because the root is not above where that walk starts.
+    #[test]
+    fn unwatching_a_child_drops_the_links_that_loop_for_the_recursive_watch_above_it() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path().join("root");
+        let child = root.join("child");
+        let sibling = root.join("sibling");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::os::unix::fs::symlink(&root, child.join("back")).unwrap();
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        for path in [&root, &child] {
+            event_loop
+                .add_watch(
+                    WatchPath::new(path, None).unwrap(),
+                    recursive_watch(),
+                    true,
+                    false,
+                )
+                .expect("watch recursively");
+        }
+        assert!(event_loop.watches.contains_key(&child.join("back/sibling")));
+
+        event_loop.unwatch(child.clone()).expect("unwatch child");
+
+        assert!(!event_loop.watches[&child].metadata.is_user_watch);
+        for path in ["back", "back/sibling"] {
+            assert!(
+                !event_loop.watches.contains_key(&child.join(path)),
+                "{path}"
+            );
+        }
+        event_loop.handle_inotify();
+        rx.try_iter().for_each(drop);
+        std::fs::write(sibling.join("file"), "").unwrap();
+        event_loop.handle_inotify();
+        let created: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| event.kind.is_create())
+            .collect();
+        assert_eq!(
+            created,
+            [Event::new(EventKind::Create(CreateKind::File)).add_path(sibling.join("file"))]
+        );
+    }
+
+    #[test]
+    fn unwatching_a_link_restores_only_what_the_recursive_watch_above_it_follows() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path().join("root");
+        let target = tmpdir.path().join("target");
+        let link = root.join("link");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        for (follow_links, link_watch) in [
+            // The watch of the link itself keeps the walk of the root from following it.
+            (
+                false,
+                non_recursive_watch().with_dereference_symlinks(false),
+            ),
+            (true, non_recursive_watch().with_dereference_symlinks(false)),
+            (false, recursive_watch()),
+            (true, recursive_watch()),
+        ] {
+            let mut event_loop = test_event_loop();
+            event_loop.follow_links = follow_links;
+            for (path, config) in [(&root, recursive_watch()), (&link, link_watch)] {
+                event_loop
+                    .add_watch(WatchPath::new(path, None).unwrap(), config, true, false)
+                    .expect("watch");
+            }
+
+            event_loop.unwatch(link.clone()).expect("unwatch link");
+
+            for path in [link.clone(), link.join("nested")] {
+                assert_eq!(event_loop.watches.contains_key(&path), follow_links);
+            }
+        }
     }
 
     #[test]
@@ -3948,9 +4495,12 @@ mod tests {
         rx.wait_ordered([expected(&link).remove_file()]);
     }
 
-    fn check_batch_with_bounded_event_handler(batch_size: usize) {
+    fn check_registration_with_bounded_event_handler(batch_size: Option<usize>) {
         let tmpdir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmpdir.path().join("child")).unwrap();
+        let directories = if batch_size.is_some() { 1 } else { 9000 };
+        for i in 0..directories {
+            std::fs::create_dir(tmpdir.path().join(i.to_string())).unwrap();
+        }
         let path = tmpdir.path().to_path_buf();
         let (events_tx, events_rx) = mpsc::sync_channel(1);
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -3962,10 +4512,18 @@ mod tests {
                 Config::default(),
             )
             .unwrap();
-            let operations = (0..batch_size)
-                .map(|_| crate::PathOp::watch_recursive(&path))
-                .collect();
-            finished_tx.send(watcher.update_paths(operations)).unwrap();
+            let result = if let Some(batch_size) = batch_size {
+                let operations = (0..batch_size)
+                    .map(|_| crate::PathOp::watch_recursive(&path))
+                    .collect();
+                watcher
+                    .update_paths(operations)
+                    .map_err(|error| error.source)
+            } else {
+                watcher.watch(&path, RecursiveMode::Recursive)
+            };
+            // Keep the watcher alive until the caller has received an event.
+            finished_tx.send((result, watcher)).unwrap();
         });
 
         // The recursive scan produces access events without any concurrent file changes.
@@ -3977,7 +4535,8 @@ mod tests {
         worker.join().unwrap();
 
         result
-            .expect("batch must finish before events are consumed")
+            .expect("registration must finish before events are consumed")
+            .0
             .expect("watch paths");
         event
             .expect("deliver buffered event to the original handler")
@@ -3986,12 +4545,39 @@ mod tests {
 
     #[test]
     fn batch_reply_precedes_bounded_event_delivery() {
-        check_batch_with_bounded_event_handler(1);
+        check_registration_with_bounded_event_handler(Some(1));
     }
 
     #[test]
     fn large_batch_reply_precedes_bounded_event_delivery() {
-        check_batch_with_bounded_event_handler(1025);
+        check_registration_with_bounded_event_handler(Some(1025));
+    }
+
+    #[test]
+    fn large_recursive_watch_reply_precedes_bounded_event_delivery() {
+        check_registration_with_bounded_event_handler(None);
+    }
+
+    #[test]
+    fn buffered_events_are_delivered_without_further_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, tmp.path(), non_recursive_watch());
+        std::fs::write(tmp.path().join("file"), b"content").unwrap();
+        // As a large registration does, empty the kernel queue: nothing is left to poll.
+        event_loop.buffer_inotify_events().unwrap();
+        assert!(!event_loop.pending_events.is_empty());
+
+        let channel = event_loop.event_loop_tx.clone();
+        let waker = event_loop.event_loop_waker.clone();
+        event_loop.run().expect("start event loop");
+        let event = rx.recv_timeout(Duration::from_secs(2));
+        channel.send(super::EventLoopMsg::Shutdown).unwrap();
+        waker.wake().unwrap();
+        assert_eq!(
+            event.expect("buffered event").unwrap().kind,
+            EventKind::Create(CreateKind::File)
+        );
     }
 
     #[test]
@@ -4134,6 +4720,38 @@ mod tests {
             expected([path, new_path]).rename_both(),
         ])
         .ensure_trackers_len(1);
+    }
+
+    /// The parent reports the rename of a subdirectory. The subdirectory does not request
+    /// IN_MOVE_SELF, so no rename_from without a tracker follows.
+    #[test]
+    fn rename_dir_is_reported_only_by_its_parent() {
+        let tmpdir = testdir();
+        let (mut watcher, mut rx) = channel_with_config::<INotifyWatcher>(
+            ChannelConfig::default()
+                .with_timeout(std::time::Duration::from_secs(1))
+                .with_watcher_config(Config::default().with_event_kinds(EventKindMask::CORE)),
+        );
+
+        let path = tmpdir.path().join("entry");
+        let new_path = tmpdir.path().join("new_path");
+        std::fs::create_dir(&path).expect("create_dir");
+
+        watcher.watch_recursively(&tmpdir);
+
+        std::fs::rename(&path, &new_path).expect("rename");
+
+        rx.wait_ordered_exact([
+            expected(&path).rename_from(),
+            expected(&new_path).rename_to(),
+            expected([path, new_path]).rename_both(),
+        ])
+        .ensure_trackers_len(1)
+        .ensure_no_tail();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
     }
 
     #[test]
@@ -4331,39 +4949,57 @@ mod tests {
     }
 
     #[test]
-    fn watch_recursively_then_unwatch_child_stops_events_from_child() {
+    fn unwatching_a_child_keeps_the_recursive_watch_above_it() {
         let tmpdir = testdir();
-        let (mut watcher, mut rx) = watcher_with_all_events();
+        let (mut watcher, mut rx) = watcher_with_data_events();
+
+        let subdir = tmpdir.path().join("subdir");
+        std::fs::create_dir_all(subdir.join("nested")).expect("create");
+
+        watcher.watch_recursively(&tmpdir);
+
+        for (mode, name) in [
+            (RecursiveMode::NonRecursive, "first"),
+            (RecursiveMode::Recursive, "second"),
+        ] {
+            let file = subdir.join("nested").join(name);
+            std::fs::write(&file, "").expect("write");
+            watcher.watch(&subdir, mode);
+            watcher.watcher.unwatch(&subdir).expect("unwatch");
+            assert_eq!(
+                watcher.watcher.watched_paths().expect("watched paths"),
+                [WatchedPath::new(
+                    tmpdir.path().to_path_buf(),
+                    RecursiveMode::Recursive
+                )]
+            );
+
+            std::fs::write(&file, "123").expect("write");
+
+            // A late event for the file of the previous mode is not what this waits for.
+            rx.wait_ordered([expected(&file).modify_data_any().multiple()]);
+        }
+    }
+
+    #[test]
+    fn unwatching_a_path_that_only_a_recursive_watch_covers_is_not_found() {
+        let tmpdir = testdir();
+        let (mut watcher, mut rx) = watcher_with_data_events();
 
         let subdir = tmpdir.path().join("subdir");
         let file = subdir.join("file");
         std::fs::create_dir(&subdir).expect("create");
+        std::fs::write(&file, "").expect("write");
 
         watcher.watch_recursively(&tmpdir);
 
-        std::fs::File::create(&file).expect("create");
+        let err = watcher.watcher.unwatch(&subdir).expect_err("unwatch");
+        assert!(matches!(err.kind, ErrorKind::WatchNotFound), "{err:?}");
+        assert_eq!(err.paths, [subdir]);
 
-        // Use wait_ordered (not _exact) because with ALL events we may get
-        // directory access events that are timing-dependent
-        rx.wait_ordered([
-            expected(&subdir).access_open_any().optional(),
-            expected(&file).create_file(),
-            expected(&file).access_open_any(),
-            expected(&file).access_close_write(),
-        ]);
+        std::fs::write(&file, "123").expect("write");
 
-        watcher.watcher.unwatch(&subdir).expect("unwatch");
-
-        std::fs::write(&file, b"123").expect("write");
-
-        std::fs::remove_dir_all(&subdir).expect("remove_dir_all");
-
-        // Use wait_ordered (not _exact) because with ALL events we may get
-        // directory access events that are timing-dependent
-        rx.wait_ordered([
-            expected(&subdir).access_open_any().optional(),
-            expected(&subdir).remove_folder(),
-        ]);
+        rx.wait_ordered([expected(&file).modify_data_any().multiple()]);
     }
 
     #[test]
@@ -4608,6 +5244,137 @@ mod tests {
     // EventKindMask filtering tests
     // ============================================================
 
+    #[test]
+    fn event_kind_mask_name_only_reports_child_renames() {
+        for recursive_mode in [RecursiveMode::NonRecursive, RecursiveMode::Recursive] {
+            for is_dir in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let from = tmp.path().join("from");
+                let to = tmp.path().join("to");
+                if is_dir {
+                    std::fs::create_dir(&from).unwrap();
+                } else {
+                    std::fs::write(&from, b"content").unwrap();
+                }
+                let (tx, rx) = mpsc::channel();
+                let config = Config::default().with_event_kinds(EventKindMask::MODIFY_NAME);
+                let mut event_loop = EventLoop::new(
+                    super::inotify_sys::Inotify::init().unwrap(),
+                    Box::new(tx),
+                    &config,
+                )
+                .unwrap();
+                watch(
+                    &mut event_loop,
+                    tmp.path(),
+                    WatchPathConfig::new(recursive_mode),
+                );
+
+                std::fs::rename(&from, &to).unwrap();
+                event_loop.handle_inotify();
+                let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+                assert_eq!(
+                    events.len(),
+                    3,
+                    "{recursive_mode:?}, is_dir={is_dir}: {events:?}"
+                );
+                let tracker = events[0].tracker().expect("rename cookie");
+                assert_eq!(
+                    events,
+                    [
+                        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                            .add_path(from.clone())
+                            .set_tracker(tracker),
+                        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                            .add_path(to.clone())
+                            .set_tracker(tracker),
+                        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                            .add_path(from)
+                            .add_path(to)
+                            .set_tracker(tracker),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_watch_removes_moved_out_subdirs_without_remove_mask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let child = root.join("child");
+        let moved = tmp.path().join("moved");
+        std::fs::create_dir_all(child.join("nested")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let config = Config::default().with_event_kinds(EventKindMask::MODIFY_DATA);
+        let mut event_loop = EventLoop::new(
+            super::inotify_sys::Inotify::init().unwrap(),
+            Box::new(tx),
+            &config,
+        )
+        .unwrap();
+        watch(&mut event_loop, &root, recursive_watch());
+
+        std::fs::rename(&child, &moved).unwrap();
+        event_loop.handle_inotify();
+        assert_eq!(
+            event_loop.watches.len(),
+            1,
+            "only the root should remain watched"
+        );
+        assert!(
+            rx.try_iter().next().is_none(),
+            "rename events must be filtered"
+        );
+
+        std::fs::write(moved.join("nested/file"), b"outside").unwrap();
+        event_loop.handle_inotify();
+        assert!(
+            rx.try_iter().next().is_none(),
+            "moved-out files must not be reported"
+        );
+
+        let file = root.join("file");
+        std::fs::write(&file, b"inside").unwrap();
+        event_loop.handle_inotify();
+        assert_eq!(
+            rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(file)]
+        );
+    }
+
+    #[test]
+    fn recursive_watch_does_not_overflow_on_its_own_access_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A default Linux queue holds 16,384 events. Each child directory produces an
+        // OPEN for itself and for its parent; ALL also produces both CLOSE_NOWRITEs.
+        let directories = 9000;
+        for i in 0..directories {
+            std::fs::create_dir(tmp.path().join(i.to_string())).unwrap();
+        }
+        for mask in [Config::default().event_kinds(), EventKindMask::ALL] {
+            let (tx, rx) = mpsc::channel();
+            let mut event_loop = EventLoop::new(
+                super::inotify_sys::Inotify::init().unwrap(),
+                Box::new(tx),
+                &Config::default().with_event_kinds(mask),
+            )
+            .unwrap();
+            watch(&mut event_loop, tmp.path(), recursive_watch());
+            event_loop.handle_inotify();
+            let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+            let rescans = events.iter().filter(|event| event.need_rescan()).count();
+            assert_eq!(rescans, 0, "the watch's own scan must not overflow");
+            let opens = 2 * directories + 1;
+            let expected = if mask == EventKindMask::ALL {
+                2 * opens
+            } else {
+                opens
+            };
+            assert_eq!(events.len(), expected);
+        }
+    }
+
     /// Test that CORE config does not produce Access events.
     #[test]
     fn event_kind_mask_core_config_no_access_events() {
@@ -4626,6 +5393,37 @@ mod tests {
         // With CORE config, we should only get create event, no access events
         rx.wait_ordered_exact([expected(&path).create_file()])
             .ensure_no_tail();
+    }
+
+    /// Reading a file produces only Open by default; closing a writable file still reports Close(Write).
+    #[test]
+    fn event_kind_mask_default_config_preserves_v8_access_events() {
+        let tmpdir = testdir();
+        let path = tmpdir.path().join("entry");
+        std::fs::write(&path, b"123").expect("write");
+        let (mut watcher, mut rx) = channel_with_config::<INotifyWatcher>(
+            ChannelConfig::default().with_timeout(std::time::Duration::from_secs(1)),
+        );
+        watcher.watch_nonrecursively(&tmpdir);
+
+        std::fs::read(&path).expect("read");
+
+        rx.wait_ordered_exact([expected(&path).access_open_any()])
+            .ensure_no_tail();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open for writing");
+        rx.wait_ordered_exact([
+            expected(&path).access_open_any(),
+            expected(&path).access_close_write(),
+        ])
+        .ensure_no_tail();
     }
 
     /// Test that EventKindMask::ALL config produces Access events.
@@ -4682,7 +5480,8 @@ mod tests {
         assert!(watch_mask.intersects(WatchMask::MOVED_FROM));
         assert!(watch_mask.intersects(WatchMask::MODIFY));
         assert!(watch_mask.intersects(WatchMask::ATTRIB));
-        assert!(watch_mask.intersects(WatchMask::MOVE_SELF));
+        // Only the path of a user watch requests MOVE_SELF
+        assert!(!watch_mask.intersects(WatchMask::MOVE_SELF));
 
         // CORE does NOT include ACCESS (OPEN, CLOSE_WRITE, CLOSE_NOWRITE)
         // Note: CLOSE_WRITE generates Access events, not Modify events
@@ -4748,25 +5547,28 @@ mod tests {
     }
 
     #[test]
-    fn event_kind_mask_to_watch_mask_recursive_includes_create() {
+    fn event_kind_mask_to_watch_mask_recursive_tracks_directory_changes() {
         use super::event_kind_mask_to_watch_mask;
 
-        // Recursive mode includes CREATE|MOVED_TO even without CREATE in mask
+        // Recursive bookkeeping requires CREATE and both move events regardless of the mask.
         let watch_mask = event_kind_mask_to_watch_mask(EventKindMask::MODIFY_DATA, true);
         assert!(watch_mask.intersects(WatchMask::CREATE));
         assert!(watch_mask.intersects(WatchMask::MOVED_TO));
+        assert!(watch_mask.intersects(WatchMask::MOVED_FROM));
         assert!(watch_mask.intersects(WatchMask::MODIFY));
 
-        // Empty mask with recursive still includes CREATE|MOVED_TO
+        // An empty mask still maintains the recursive watches.
         let watch_mask = event_kind_mask_to_watch_mask(EventKindMask::empty(), true);
         assert!(watch_mask.intersects(WatchMask::CREATE));
         assert!(watch_mask.intersects(WatchMask::MOVED_TO));
+        assert!(watch_mask.intersects(WatchMask::MOVED_FROM));
         assert!(!watch_mask.intersects(WatchMask::MODIFY));
 
         // Non-recursive mode does not include CREATE when not requested
         let watch_mask = event_kind_mask_to_watch_mask(EventKindMask::MODIFY_DATA, false);
         assert!(!watch_mask.intersects(WatchMask::CREATE));
         assert!(!watch_mask.intersects(WatchMask::MOVED_TO));
+        assert!(!watch_mask.intersects(WatchMask::MOVED_FROM));
         assert!(watch_mask.intersects(WatchMask::MODIFY));
     }
 

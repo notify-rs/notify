@@ -2,10 +2,23 @@
 
 ## unreleased
 
-- CHANGE: raise MSRV to 1.91
-- FEATURE: add `user_data` to `EventAttributes` and `Event`, including serde and Debug support. The value participates in event equality and hashing so deduplication retains notifications with distinct watch IDs [#1012]
+## notify-types 2.3.1 (2026-11-15)
+
+- CHANGE: `debouncer_mini::DebouncedEventBatch` is now `#[non_exhaustive]`. No major version bump: only `notify-debouncer-mini` 0.8 RCs use this type. See the [migration guide](../docs/UPGRADING_V8_TO_V9.md#5-mini-debouncer-notifications) for matching changes [#1106].
+- DOCS: clarify that `EventKindMask::default()` includes all events, while notify's `Config::default()` excludes `ACCESS_CLOSE_NOWRITE` [#1096]
+
+[#1096]: https://github.com/notify-rs/notify/pull/1096
+[#1106]: https://github.com/notify-rs/notify/pull/1106
+
+## notify-types 2.3.0 (2026-11-09)
+
+- CHANGE: raise MSRV from 1.88 to 1.91
+- FEATURE: add `user_data` to `EventAttributes` and `Event`, including serde and Debug support. The value participates in event equality and hashing so deduplication retains notifications with distinct watch IDs [#1012] [#1069]
+- DOCS: clarify how to pair rename events when several watches share a tracker [#1072]
 
 [#1012]: https://github.com/notify-rs/notify/issues/1012
+[#1069]: https://github.com/notify-rs/notify/pull/1069
+[#1072]: https://github.com/notify-rs/notify/pull/1072
 
 ## notify-types 2.2.0 (2026-10-28)
 

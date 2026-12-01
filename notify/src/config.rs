@@ -58,7 +58,7 @@ pub enum WindowsPathSeparatorStyle {
 /// ```
 ///
 /// Some options can be changed during runtime, others have to be set when creating the watcher backend.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct Config {
     /// See [Config::with_poll_interval]
     poll_interval: Option<Duration>,
@@ -113,16 +113,16 @@ impl Config {
         self
     }
 
-    /// For the [`PollWatcher`](crate::PollWatcher) backend.
+    /// Compare file contents for [`PollWatcher`](crate::PollWatcher).
     ///
-    /// Optional feature that will evaluate the contents of changed files to determine if
-    /// they have indeed changed using a fast hashing algorithm.  This is especially important
-    /// for pseudo filesystems like those on Linux under /sys and /proc which are not obligated
-    /// to respect any other filesystem norms such as modification timestamps, file sizes, etc.
-    /// By enabling this feature, performance will be significantly impacted as all files will
-    /// need to be read and hashed at each `poll_interval`.
+    /// When enabled, each scan reads and hashes every regular file, increasing I/O and CPU usage.
+    /// Content changes produce `Modify(Data(Any))`; modification time changes with identical
+    /// contents produce `Modify(Metadata(WriteTime))`.
     ///
-    /// This can't be changed during runtime. Off by default.
+    /// Without it, changes to a regular file's size or modification time produce `Modify(Data(Any))`,
+    /// including `touch`. Changes preserving both go undetected, as can happen on `/proc` and `/sys`.
+    ///
+    /// Disabled by default; cannot be changed at runtime.
     #[must_use]
     pub fn with_compare_contents(mut self, compare_contents: bool) -> Self {
         self.compare_contents = compare_contents;
@@ -160,8 +160,12 @@ impl Config {
     /// performance. On other backends (kqueue, Windows, FSEvents, PollWatcher),
     /// filtering is applied in userspace.
     ///
-    /// The default is [`EventKindMask::ALL`], which includes all events.
-    /// Use [`EventKindMask::CORE`] to exclude access events.
+    /// The default is `CORE | ACCESS_OPEN | ACCESS_CLOSE`, the events that notify v8 reported.
+    /// [`EventKindMask::ALL`] (also `EventKindMask::default()`) adds `ACCESS_CLOSE_NOWRITE`,
+    /// which reports closing a file or directory that was opened without write access.
+    /// Recursive registration itself generates access events as it reads directories.
+    /// Use [`EventKindMask::CORE`] to exclude access events, or `CORE | ACCESS_CLOSE`
+    /// to keep close-after-write notifications without these directory access events.
     ///
     /// This can't be changed during runtime.
     ///
@@ -219,7 +223,7 @@ impl Config {
     ///
     /// Off by default and ignored by other backends. Cannot be changed via
     /// [`Watcher::configure`](crate::Watcher::configure); create a new watcher to switch modes.
-    /// Uses a 64 KiB read buffer instead of 16 KiB.
+    /// Both notification modes use a 64 KiB read buffer per OS watch.
     #[must_use]
     pub fn with_windows_extended_information(mut self, extended_information: bool) -> Self {
         self.windows_extended_information = extended_information;
@@ -265,7 +269,9 @@ impl Default for Config {
             poll_interval: Some(Duration::from_secs(30)),
             compare_contents: false,
             follow_symlinks: true,
-            event_kinds: EventKindMask::ALL,
+            event_kinds: EventKindMask::CORE
+                | EventKindMask::ACCESS_OPEN
+                | EventKindMask::ACCESS_CLOSE,
             windows_path_separator_style: WindowsPathSeparatorStyle::Auto,
             windows_extended_information: false,
             fsevent_latency: Duration::ZERO,
@@ -359,10 +365,41 @@ impl WatchPathConfig {
     }
 }
 
+/// A registered path and its recursive mode, returned by
+/// [`Watcher::watched_paths`](crate::Watcher::watched_paths).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct WatchedPath {
+    /// The watched path, as it was passed to the watcher.
+    pub path: PathBuf,
+    /// Whether the watch covers the path's descendants.
+    pub recursive_mode: RecursiveMode,
+}
+
+impl WatchedPath {
+    /// Creates a watched path with the given path and recursive mode.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use notify::{RecursiveMode, WatchedPath};
+    ///
+    /// let watched = WatchedPath::new("src".into(), RecursiveMode::Recursive);
+    /// ```
+    #[must_use]
+    pub fn new(path: PathBuf, recursive_mode: RecursiveMode) -> Self {
+        Self {
+            path,
+            recursive_mode,
+        }
+    }
+}
+
 /// An operation to apply to a watcher
 ///
 /// See [`Watcher::update_paths`](crate::Watcher::update_paths) for more information.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PathOp {
     /// Path should be watched
     Watch(PathBuf, WatchPathConfig),
@@ -418,9 +455,12 @@ mod tests {
     use notify_types::event::EventKindMask;
 
     #[test]
-    fn config_default_event_kinds_is_all() {
+    fn config_default_event_kinds_excludes_close_nowrite() {
         let config = Config::default();
-        assert_eq!(config.event_kinds(), EventKindMask::ALL);
+        assert_eq!(
+            config.event_kinds(),
+            EventKindMask::ALL - EventKindMask::ACCESS_CLOSE_NOWRITE
+        );
     }
 
     #[test]
@@ -440,13 +480,6 @@ mod tests {
     fn config_with_empty_mask() {
         let config = Config::default().with_event_kinds(EventKindMask::empty());
         assert!(config.event_kinds().is_empty());
-    }
-
-    #[test]
-    fn event_kind_mask_default_matches_config_default() {
-        // Verify cross-crate consistency: both defaults should be ALL
-        assert_eq!(EventKindMask::default(), Config::default().event_kinds());
-        assert_eq!(EventKindMask::default(), EventKindMask::ALL);
     }
 
     #[test]

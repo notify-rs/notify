@@ -6,7 +6,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! notify = "9.0.0-rc.7"
+//! notify = "9.0.0"
 //! ```
 //!
 //! If you want debounced events (or don't need them in-order), see [notify-debouncer-mini](https://docs.rs/notify-debouncer-mini/latest/notify_debouncer_mini/)
@@ -31,7 +31,7 @@
 //! Events are serializable via [serde](https://serde.rs) if the `serde` feature is enabled:
 //!
 //! ```toml
-//! notify = { version = "9.0.0-rc.7", features = ["serde"] }
+//! notify = { version = "9.0.0", features = ["serde"] }
 //! ```
 //!
 //! # Known Problems
@@ -51,9 +51,8 @@
 //! Polling compares the state observed at each scan; changes that occur and are reverted between
 //! scans may be missed.
 //!
-//! If modification timestamps do not reliably reflect content changes, enable
-//! [`Config::with_compare_contents`] with `true`.
-//! This reads and hashes each file on every scan, increasing I/O and CPU usage.
+//! Enable [`Config::with_compare_contents`] to detect changes that preserve modification times
+//! and file sizes. This reads and hashes every regular file on each scan.
 //!
 //! ### Docker with Linux on macOS M1
 //!
@@ -66,6 +65,26 @@
 //! some events cannot be observed easily when trying to follow files that do not
 //! belong to you. In this case, reverting to the pollwatcher can fix the issue,
 //! with a slight performance cost.
+//!
+//! ### macOS, FSEvents: limit on watched paths
+//!
+//! To avoid an FSEvents bug that closes unrelated file descriptors, notify limits the
+//! combined stream roots of its FSEvents watchers to `floor(soft RLIMIT_NOFILE / 12)`
+//! per process (21 for a soft limit of 256). This is a precaution based on observed
+//! behavior, not a limit documented by Apple.
+//!
+//! Nested watches on the same volume share a recursive ancestor's stream root.
+//! Files beneath that root do not count separately.
+//!
+//! An operation that exceeds the current limit fails with [`ErrorKind::MaxFilesWatch`],
+//! leaving existing watches running. Removing a recursive watch or changing it to
+//! [`RecursiveMode::NonRecursive`] can expose nested watches as separate roots;
+//! unwatch those first if necessary. Lowering the soft limit can also prevent removals
+//! until the replacement stream fits.
+//! [`Watcher::update_paths`] checks each operation and preserves successful earlier operations.
+//!
+//! To watch more paths, raise `RLIMIT_NOFILE`, watch a common ancestor recursively, or
+//! use another backend. kqueue also has descriptor limits; [`PollWatcher`] avoids this limit.
 //!
 //! ### macOS/APFS: `std::fs::copy` can trigger events on the source path
 //!
@@ -270,10 +289,12 @@
 
 #![deny(missing_docs)]
 
-pub use config::{Config, PathOp, RecursiveMode, WatchPathConfig, WindowsPathSeparatorStyle};
+pub use config::{
+    Config, PathOp, RecursiveMode, WatchPathConfig, WatchedPath, WindowsPathSeparatorStyle,
+};
 pub use error::{Error, ErrorKind, Result, UpdatePathsError};
 pub use notify_types::event::{self, Event, EventKind, EventKindMask};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) type StdResult<T, E> = std::result::Result<T, E>;
 pub(crate) type Receiver<T> = std::sync::mpsc::Receiver<T>;
@@ -521,10 +542,15 @@ pub trait Watcher {
 
     /// Stop watching a path.
     ///
+    /// Only a path that was passed to [`Watcher::watch`] can be unwatched. A recursive watch
+    /// above `path` keeps reporting it, so unwatching cannot exclude a subtree from a recursive
+    /// watch.
+    ///
     /// # Errors
     ///
     /// Returns an error in the case that `path` has not been watched or if removing the watch
-    /// fails.
+    /// fails. A path that only a recursive watch above it covers has not been watched, and
+    /// unwatching it returns [`ErrorKind::WatchNotFound`].
     fn unwatch(&mut self, path: &Path) -> Result<()>;
 
     /// Add/remove paths to watch in batch.
@@ -598,7 +624,7 @@ pub trait Watcher {
     /// # Errors
     ///
     /// Returns an error if the watcher implementation cannot provide this information.
-    fn watched_paths(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths(&self) -> Result<Vec<WatchedPath>> {
         Err(Error::generic(
             "listing watched paths is not supported by this watcher",
         ))
@@ -706,7 +732,7 @@ mod tests {
 
     use super::{
         Config, Error, ErrorKind, Event, NullWatcher, PathOp, PollWatcher, RecommendedWatcher,
-        RecursiveMode, Result, StdResult, WatchPathConfig, Watcher, WatcherKind,
+        RecursiveMode, Result, StdResult, WatchPathConfig, WatchedPath, Watcher, WatcherKind,
     };
     use crate::test::*;
 
@@ -804,12 +830,10 @@ mod tests {
             .expect("test paths should always be canonicalizable")
     }
 
-    fn canonical_watch_set(
-        paths: Vec<(PathBuf, RecursiveMode)>,
-    ) -> HashSet<(PathBuf, RecursiveMode)> {
+    fn canonical_watch_set(paths: Vec<WatchedPath>) -> HashSet<(PathBuf, RecursiveMode)> {
         paths
             .into_iter()
-            .map(|(path, recursive_mode)| (canonical_or_path(&path), recursive_mode))
+            .map(|watched| (canonical_or_path(&watched.path), watched.recursive_mode))
             .collect()
     }
 
@@ -831,11 +855,7 @@ mod tests {
                 Ok(()) => return Ok(()),
                 Err(err)
                     if RecommendedWatcher::kind() == WatcherKind::Fsevent
-                        && matches!(
-                            &err.kind,
-                            ErrorKind::Generic(message)
-                                if message == "unable to start FSEvent stream"
-                        )
+                        && matches!(err.kind, ErrorKind::WatchStartFailed)
                         && attempt < FSEVENT_WATCH_RETRIES =>
                 {
                     let _ = watcher.unwatch(path);
@@ -922,10 +942,10 @@ mod tests {
         watch_with_retry(&mut watcher, &relative_dir, RecursiveMode::Recursive)?;
 
         assert!(
-            watcher
-                .watched_paths()?
-                .iter()
-                .any(|(path, mode)| path == &relative_dir && *mode == RecursiveMode::Recursive),
+            watcher.watched_paths()?.contains(&WatchedPath::new(
+                relative_dir.clone(),
+                RecursiveMode::Recursive
+            )),
             "watched_paths() did not preserve relative watch path"
         );
 
@@ -997,11 +1017,7 @@ mod tests {
                 Ok(()) => break,
                 Err(err)
                     if RecommendedWatcher::kind() == WatcherKind::Fsevent
-                        && matches!(
-                            &err.source.kind,
-                            ErrorKind::Generic(message)
-                            if message == "unable to start FSEvent stream"
-                        )
+                        && matches!(err.source.kind, ErrorKind::WatchStartFailed)
                         && attempt < FSEVENT_UPDATE_PATHS_RETRIES =>
                 {
                     let delay_factor = 1u32 << attempt;
@@ -1165,9 +1181,7 @@ mod tests {
 
         let watched = watcher.watched_paths()?;
         assert!(
-            watched
-                .iter()
-                .any(|(path, mode)| path == &child && *mode == RecursiveMode::Recursive),
+            watched.contains(&WatchedPath::new(child.clone(), RecursiveMode::Recursive)),
             "watched_paths() did not preserve explicit child path: {watched:?}"
         );
 
