@@ -370,14 +370,11 @@ impl ReadDirectoryChangesServer {
                         let _ = self.cmd_tx.send(res);
                     }
                     Action::Unwatch(id) => {
-                        self.remove_directory(id);
+                        // Nobody waits for this one; `stop_watch` has logged a failure.
+                        let _ = self.remove_directory(id);
                     }
                     Action::UnwatchAck(path) => {
-                        let res = if self.remove_watch(path.clone()) {
-                            Ok(path)
-                        } else {
-                            Err(Error::watch_not_found().add_path(path))
-                        };
+                        let res = self.unwatch_ack(path);
                         let _ = self.cmd_tx.send(res);
                     }
                     Action::GetWatchedPaths(tx) => {
@@ -396,7 +393,7 @@ impl ReadDirectoryChangesServer {
                     Action::Stop => {
                         stopped = true;
                         for data in self.directories.values() {
-                            stop_watch(data);
+                            let _ = stop_watch(data);
                         }
                         break;
                     }
@@ -502,7 +499,7 @@ impl ReadDirectoryChangesServer {
             .get(&watched_path)
             .is_some_and(|watch| watch.directory_id != id)
         {
-            self.remove_watch(watched_path.clone());
+            let _ = self.remove_watch(watched_path.clone());
         }
         self.watches.insert(
             watched_path.clone(),
@@ -577,9 +574,21 @@ impl ReadDirectoryChangesServer {
         Ok(data)
     }
 
-    fn remove_watch(&mut self, path: PathBuf) -> bool {
+    /// The reply to `Watcher::unwatch`. It is an error when the watch was removed but the OS
+    /// directory handle could not be closed (see `stop_watch`), so the caller does not assume
+    /// the directory is released, e.g. before ejecting its volume.
+    fn unwatch_ack(&mut self, path: PathBuf) -> Result<PathBuf> {
+        match self.remove_watch(path.clone()) {
+            Ok(true) => Ok(path),
+            Ok(false) => Err(Error::watch_not_found().add_path(path)),
+            Err(err) => Err(Error::io(err).add_path(path)),
+        }
+    }
+
+    /// Returns whether the path was watched, or the error of `stop_watch`.
+    fn remove_watch(&mut self, path: PathBuf) -> io::Result<bool> {
         let Some(watch) = self.watches.remove(&path) else {
-            return false;
+            return Ok(false);
         };
         let remove_directory =
             match &mut *self.directories[&watch.directory_id].targets.borrow_mut() {
@@ -590,14 +599,14 @@ impl ReadDirectoryChangesServer {
                 }
             };
         if remove_directory {
-            self.remove_directory(watch.directory_id);
+            self.remove_directory(watch.directory_id)?;
         }
-        true
+        Ok(true)
     }
 
-    fn remove_directory(&mut self, id: u64) {
+    fn remove_directory(&mut self, id: u64) -> io::Result<()> {
         let Some(data) = self.directories.remove(&id) else {
-            return;
+            return Ok(());
         };
         data.targets.borrow().for_each(|target| {
             if self
@@ -611,7 +620,7 @@ impl ReadDirectoryChangesServer {
         if self.file_directories.get(&data.dir) == Some(&id) {
             self.file_directories.remove(&data.dir);
         }
-        stop_watch(&data);
+        stop_watch(&data)
     }
 
     fn configure_raw_mode(&mut self, _config: Config, tx: BoundSender<Result<bool>>) {
@@ -620,16 +629,22 @@ impl ReadDirectoryChangesServer {
     }
 }
 
-fn stop_watch(ws: &ReadData) {
+/// Cancels the read of a watch and closes its directory handle. If `CancelIo` fails the handle
+/// stays open (see below) and its error is returned, so that `unwatch` can report that the
+/// directory is not released.
+fn stop_watch(ws: &ReadData) -> io::Result<()> {
     // A successful completion may already be queued when cancellation starts. Mark the watch
     // first so that callback does not rearm ReadDirectoryChangesW with the handle closed below.
     ws.stopping.set(true);
     unsafe {
         if CancelIo(ws.handle) == 0 {
+            // Capture the failure before logging can overwrite the last OS error.
+            let err = io::Error::last_os_error();
             // A read may still be in flight, and its completion routine would use the directory
             // handle and release the semaphore. Neither can be closed safely, so leak them
             // (the handle, semaphore, and pending request) instead.
-            log::error!("CancelIo failed; leaking the directory handle of a stopped watch");
+            log::error!("CancelIo failed; leaking the directory handle of a stopped watch: {err}");
+            return Err(err);
         } else {
             // Wait for the completion to reclaim the pending request.
             while WaitForSingleObjectEx(ws.complete_sem, INFINITE, 1) != WAIT_OBJECT_0 {
@@ -641,6 +656,7 @@ fn stop_watch(ws: &ReadData) {
             CloseHandle(ws.complete_sem);
         }
     }
+    Ok(())
 }
 
 fn start_read(mut request: Box<ReadDirectoryRequest>) -> io::Result<()> {
@@ -1530,7 +1546,7 @@ mod tests {
         let data = Rc::get_mut(&mut request.data).unwrap();
         data.handle = dir_handle;
         data.complete_sem = complete_sem;
-        super::stop_watch(data);
+        super::stop_watch(data).unwrap();
 
         assert_eq!(
             SEEN.load(Ordering::SeqCst),
