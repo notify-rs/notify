@@ -3657,6 +3657,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unwatching_an_outer_watch_keeps_what_a_nested_recursive_watch_covers() {
+        for outer_first in [true, false] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let outer = tmpdir.path().join("outer");
+            let inner = outer.join("inner");
+            let flat = inner.join("flat");
+            std::fs::create_dir_all(&flat).unwrap();
+
+            let (mut event_loop, rx) = test_event_loop_with_events();
+            if outer_first {
+                watch(&mut event_loop, &outer, recursive_watch());
+            }
+            watch(&mut event_loop, &inner, recursive_watch());
+            watch(&mut event_loop, &flat, non_recursive_watch());
+            if !outer_first {
+                watch(&mut event_loop, &outer, recursive_watch());
+            }
+            event_loop.unwatch(outer).expect("unwatch outer");
+
+            // `inner` still watches the directories that appear below `flat`.
+            let new = flat.join("new");
+            std::fs::create_dir(&new).unwrap();
+            event_loop.handle_inotify();
+            assert!(event_loop.watches.contains_key(&new));
+            let file = new.join("file");
+            std::fs::write(&file, "").unwrap();
+            event_loop.handle_inotify();
+            let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.kind.is_create() && event.paths == [file.clone()]),
+                "{events:?}"
+            );
+        }
+    }
+
     /// Nothing below a locked directory can be examined or watched again.
     #[test]
     fn unwatching_a_child_keeps_the_descriptors_of_the_recursive_watch_above_it() {
