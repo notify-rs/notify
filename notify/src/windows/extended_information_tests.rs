@@ -617,3 +617,41 @@ fn unrequested_cancellation_reports_an_error_and_unwatches() {
         WAIT_OBJECT_0
     );
 }
+
+// A read start that succeeds, with the exact API signature.
+unsafe extern "system" fn succeed_extended_read(
+    _: HANDLE,
+    _: *mut c_void,
+    _: u32,
+    _: windows_sys::core::BOOL,
+    _: u32,
+    _: *mut u32,
+    _: *mut OVERLAPPED,
+    _: LPOVERLAPPED_COMPLETION_ROUTINE,
+    _: i32,
+) -> windows_sys::core::BOOL {
+    1
+}
+
+#[test]
+fn access_denied_without_deletion_and_a_successful_rearm_reports_a_rescan() {
+    let dir = tempdir().unwrap();
+    let (mut request, events, actions) = request(true);
+    let data = Rc::get_mut(&mut request.data).unwrap();
+    target_mut(data).user_data = Some(7);
+    let sem = semaphore();
+    data.complete_sem = sem.as_raw_handle();
+    data.dir = dir.path().to_path_buf();
+    data.read_directory_changes_ex = Some(succeed_extended_read);
+
+    // The directory exists and the invalid handle cannot be delete-pending, so the read is
+    // rearmed; the notifications of the failed completion are gone.
+    complete(request, ERROR_ACCESS_DENIED, 0);
+
+    let results: Vec<_> = events.try_iter().collect();
+    assert_eq!(results.len(), 1, "unexpected events: {results:?}");
+    let event = results[0].as_ref().unwrap();
+    assert!(event.need_rescan());
+    assert_eq!(event.user_data(), Some(7));
+    assert!(actions.try_recv().is_err(), "the watch must go on");
+}

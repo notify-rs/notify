@@ -988,7 +988,13 @@ unsafe extern "system" fn handle_event(
     };
     let rearm_error = start_read(request).err();
 
-    if rescan {
+    // An ERROR_ACCESS_DENIED completion that got here (directory still there, not delete-pending)
+    // carries no notifications, so whatever changed since the previous read is lost, just like in
+    // the zero-byte case. If the read was rearmed the watch goes on, so say that details were lost;
+    // if not, the rearm error below ends the watch and is what the handler hears.
+    let access_denied_then_rearmed = error_code == ERROR_ACCESS_DENIED && rearm_error.is_none();
+
+    if rescan || access_denied_then_rearmed {
         data.emit_rescan();
     } else if let Err(error) = dispatch_notifications(&data, &targets, pending) {
         data.emit_error(error);
