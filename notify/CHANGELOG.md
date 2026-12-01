@@ -3,6 +3,7 @@
 ## unreleased
 
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
+- FIX: [Windows] report an `ERROR_OPERATION_ABORTED` read completion that `notify` did not request as an error and drop the watch, instead of ending the read silently
 
 ## notify 9.0.1 (2026-12-19)
 

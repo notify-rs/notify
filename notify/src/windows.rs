@@ -26,8 +26,8 @@ use std::slice;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED,
-    ERROR_SUCCESS, FARPROC, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOTIFY_ENUM_DIR, ERROR_SUCCESS, FARPROC, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
@@ -935,11 +935,6 @@ unsafe extern "system" fn handle_event(
     }
 
     match error_code {
-        ERROR_OPERATION_ABORTED => {
-            // Cancellation ends this read; the request can now be released.
-            unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
-            return;
-        }
         ERROR_ACCESS_DENIED => {
             // ReadDirectoryChangesW returns ERROR_ACCESS_DENIED both when the handle
             // has been invalidated (usually because the watched dir was deleted) and
@@ -965,7 +960,8 @@ unsafe extern "system" fn handle_event(
             // Continue below to rearm the watch before classifying and delivering events.
         }
         _ => {
-            // Both notification formats report fatal read errors to the handler.
+            // Both notification formats report fatal read errors to the handler. This includes
+            // ERROR_OPERATION_ABORTED: `stopping` was checked above, so nobody here asked for it.
             data.emit_error(io::Error::from_raw_os_error(error_code as i32));
             data.unwatch();
             unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };

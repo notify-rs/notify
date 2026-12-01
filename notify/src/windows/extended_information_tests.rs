@@ -5,7 +5,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc;
 use std::time::Duration;
 use tempfile::tempdir;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_HANDLE, SetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_HANDLE, ERROR_OPERATION_ABORTED, SetLastError,
+};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 #[test]
@@ -594,4 +596,26 @@ fn malformed_and_overflow_completions_report_loss_even_when_rearming_fails() {
             );
         }
     }
+}
+
+#[test]
+fn unrequested_cancellation_reports_an_error_and_unwatches() {
+    let (mut request, events, actions) = request(false);
+    let data = Rc::get_mut(&mut request.data).unwrap();
+    let sem = semaphore();
+    data.complete_sem = sem.as_raw_handle();
+    let id = data.id;
+
+    complete(request, ERROR_OPERATION_ABORTED, 0);
+
+    let results: Vec<_> = events.try_iter().collect();
+    assert_eq!(results.len(), 1, "unexpected events: {results:?}");
+    assert!(
+        matches!(results[0].as_ref().unwrap_err().kind, ErrorKind::Io(ref error) if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32))
+    );
+    assert!(matches!(actions.try_recv().unwrap(), Action::Unwatch(i) if i == id));
+    assert_eq!(
+        unsafe { WaitForSingleObjectEx(sem.as_raw_handle(), 0, 0) },
+        WAIT_OBJECT_0
+    );
 }
