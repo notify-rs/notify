@@ -936,6 +936,10 @@ unsafe extern "system" fn handle_event(
 
     match error_code {
         ERROR_OPERATION_ABORTED => {
+            // `stopping` was checked above, so nobody here asked for this cancellation: the read
+            // ends and is not rearmed. Tell the handler instead of leaving a dead watch.
+            data.emit_error(io::Error::from_raw_os_error(error_code as i32));
+            data.unwatch();
             // Cancellation ends this read; the request can now be released.
             unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
             return;
