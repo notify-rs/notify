@@ -4,6 +4,7 @@
 
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
 - FIX: [Windows] report an `ERROR_OPERATION_ABORTED` read completion that `notify` did not request as an error and drop the watch, instead of ending the read silently
+- FIX: [Windows] emit a rescan event when a read that failed with `ERROR_ACCESS_DENIED` is rearmed because its directory still exists, since the changes of that read are lost
 
 ## notify 9.0.1 (2026-12-19)
 
