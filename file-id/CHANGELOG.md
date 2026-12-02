@@ -2,6 +2,7 @@
 
 ## unreleased
 
+- DEPS: upgrade `windows-sys` to 0.101
 - FEATURE: support file ID lookups and the CLI on WASI Preview 1 and Preview 2
 - CHANGE: raise MSRV to 1.91
 - CHANGE: add `#[must_use]` annotations to `FileId` constructors
