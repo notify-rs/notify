@@ -208,6 +208,65 @@ fn add_watch_by_event(
     }
 }
 
+/// Queue a watch for a symlink that appeared below a recursive watch.
+///
+/// inotify does not set `IN_ISDIR` on a symlink, and a directory watch does not report writes to
+/// the file a symlink names. Directory targets are walked; other targets are watched directly.
+fn queue_followed_symlink(
+    path: &Path,
+    follow_links: bool,
+    watches: &HashMap<PathBuf, Watch>,
+    barriers: &HashSet<PathBuf>,
+    add_directories: &mut Vec<(WatchPath, bool)>,
+    add_files: &mut Vec<WatchPath>,
+) {
+    if !follow_links || barriers.contains(path) {
+        return;
+    }
+    if !symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return;
+    }
+    // An explicit watch of the link itself decides whether that path is followed.
+    if watches
+        .get(path)
+        .is_some_and(|watch| watch.metadata.is_user_watch && !watch.dereference)
+    {
+        return;
+    }
+    let Ok(target) = metadata(path) else {
+        return;
+    };
+    let Some(parent_path) = path.parent() else {
+        return;
+    };
+    let Some(parent) = watches.get(parent_path) else {
+        return;
+    };
+    if !parent.metadata.is_recursive {
+        return;
+    }
+    let user_data = recursive_user_watch_ancestor(path, |ancestor| {
+        watches.get(ancestor).map(|watch| &watch.metadata)
+    })
+    .and_then(|root| root.user_data);
+    let watched = WatchPath::from_parts(
+        path.to_path_buf(),
+        reported_path(parent_path, &parent.metadata.reported_path, path),
+        user_data,
+    );
+    if target.is_dir() {
+        // The link's own event was already emitted. Do not replay the target's existing tree.
+        add_directories.push((watched, false));
+    } else {
+        add_files.push(watched);
+    }
+}
+
+fn followed_file_symlink(path: &Path) -> bool {
+    symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && metadata(path).is_ok_and(|metadata| !metadata.is_dir())
+}
+
 /// Returns the directories above `path` through the nearest recursive user watch, inclusive.
 /// A nested recursive watch can follow links outside its own root independently of outer watches.
 fn walked_ancestors(path: &Path, watches: &HashMap<PathBuf, Watch>) -> Vec<PathBuf> {
@@ -564,6 +623,7 @@ impl EventLoop {
 
     fn handle_inotify(&mut self) {
         let mut add_watches = Vec::new();
+        let mut add_file_watches = Vec::new();
         let mut remove_watches = BTreeMap::new();
         let mut moved_paths = HashSet::new();
         let mut pending_events = std::mem::take(&mut self.pending_events);
@@ -718,6 +778,14 @@ impl EventLoop {
                                             &self.watches,
                                             &mut add_watches,
                                         );
+                                        queue_followed_symlink(
+                                            path,
+                                            self.follow_links,
+                                            &self.watches,
+                                            &self.walk_barriers,
+                                            &mut add_watches,
+                                            &mut add_file_watches,
+                                        );
                                     }
                                 }
                                 if event.mask.contains(EventMask::MOVE_SELF)
@@ -752,6 +820,14 @@ impl EventLoop {
                                         *reports_subdirectories,
                                         &self.watches,
                                         &mut add_watches,
+                                    );
+                                    queue_followed_symlink(
+                                        path,
+                                        self.follow_links,
+                                        &self.watches,
+                                        &self.walk_barriers,
+                                        &mut add_watches,
+                                        &mut add_file_watches,
                                     );
                                 }
                                 if event.mask.contains(EventMask::DELETE) {
@@ -931,6 +1007,18 @@ impl EventLoop {
         for (path, report_created) in add_watches {
             let config = WatchPathConfig::new(RecursiveMode::Recursive);
             if let Err(err) = self.add_watch(path, config, false, report_created) {
+                match WalkFailure::of(&err.kind) {
+                    WalkFailure::Skip => {}
+                    WalkFailure::Report => self.event_handler.handle_event(Err(err)),
+                    WalkFailure::Abort => {
+                        self.event_handler.handle_event(Err(err));
+                        break;
+                    }
+                }
+            }
+        }
+        for path in add_file_watches {
+            if let Err(err) = self.add_single_watch(path, false, true, false) {
                 match WalkFailure::of(&err.kind) {
                     WalkFailure::Skip => {}
                     WalkFailure::Report => self.event_handler.handle_event(Err(err)),
@@ -1141,7 +1229,9 @@ impl EventLoop {
                         .watches
                         .get(&path.absolute)
                         .map(|watch| &watch.metadata);
-                    let report_entry = report_created && index > 0 && existing.is_none();
+                    let file_link = followed_file_symlink(&path.absolute);
+                    let report_entry =
+                        report_created && index > 0 && existing.is_none() && !file_link;
                     let path = roots.entry(path.absolute, existing);
                     created_path = report_entry.then(|| (path.requested.clone(), path.user_data));
                     Ok(path)
@@ -1156,9 +1246,18 @@ impl EventLoop {
             // entries below the root were reached by following links, so they observe what they
             // resolved to
             let entry_dereference = if watch_self { dereference } else { true };
+            // A symlink to a file is not a directory. Watching it recursively would record it as
+            // one and announce it as a created folder.
+            let file_link = path
+                .as_ref()
+                .is_ok_and(|path| followed_file_symlink(&path.absolute));
             // A path the walk could not reach fails the same way one it could not watch does.
             match path.and_then(|path| {
-                self.add_single_watch(path, is_recursive, entry_dereference, watch_self)
+                if file_link {
+                    self.add_single_watch(path, false, true, false)
+                } else {
+                    self.add_single_watch(path, is_recursive, entry_dereference, watch_self)
+                }
             }) {
                 Ok(()) => {
                     last_failed = None;
@@ -1607,7 +1706,8 @@ impl EventLoop {
     }
 }
 
-/// Yields the directories to watch below `from`, and the errors that hid part of the tree.
+/// Yields the directories to watch below `from`, symlinks to non-directories when links are
+/// followed, and the errors that hid part of the tree.
 ///
 /// Each directory is named the way `root` was asked for, and `barriers` are the paths the walk
 /// must not descend into. Dropping the walk's errors would leave whole subtrees unwatched with
@@ -1665,6 +1765,12 @@ fn walk_dirs(
                         };
                     }
                     if !metadata.is_dir() {
+                        // The parent directory watch names its own entries. A symlink to a file
+                        // points elsewhere, so the link itself has to be watched.
+                        // https://github.com/notify-rs/notify/issues/381
+                        if is_symlink && follow_links {
+                            return Some(Ok(path));
+                        }
                         continue;
                     }
                     let identity = (metadata.dev(), metadata.ino());
@@ -5680,6 +5786,128 @@ mod tests {
                 ..
             })
         ))
+    }
+
+    /// A recursive watch follows a symlink to a file, including one created later.
+    /// https://github.com/notify-rs/notify/issues/381
+    #[test]
+    fn recursive_watch_reports_writes_through_a_symlink_to_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("a.d");
+        let target = tmp.path().join("readme.md");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let link = root.join("b");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+
+        std::fs::write(&target, b"new").unwrap();
+        event_loop.handle_inotify();
+        let modifies: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Data(DataChange::Any))
+                )
+            })
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(modifies, [link]);
+    }
+
+    #[test]
+    fn recursive_watch_follows_a_file_symlink_created_after_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("readme.md");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let link = root.join("b");
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        event_loop.handle_inotify();
+        assert!(
+            event_loop.watches.contains_key(&link),
+            "a new symlink to a file must be watched"
+        );
+
+        rx.try_iter().for_each(drop);
+        std::fs::write(&target, b"new").unwrap();
+        event_loop.handle_inotify();
+        let modifies: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Modify(ModifyKind::Data(DataChange::Any))
+                )
+            })
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(modifies, [link]);
+    }
+
+    #[test]
+    fn recursive_watch_follows_a_directory_symlink_created_after_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        let link = root.join("link");
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        event_loop.handle_inotify();
+        assert!(event_loop.watches.contains_key(&link.join("nested")));
+
+        rx.try_iter().for_each(drop);
+        let file = link.join("nested").join("file");
+        std::fs::write(&file, b"x").unwrap();
+        event_loop.handle_inotify();
+        let created: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| event.kind == EventKind::Create(CreateKind::File))
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(created, [file]);
+    }
+
+    #[test]
+    fn recursive_watch_does_not_follow_file_symlinks_when_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let target = tmp.path().join("readme.md");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let link = root.join("b");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        event_loop.follow_links = false;
+        watch(&mut event_loop, &root, recursive_watch());
+        assert!(!event_loop.watches.contains_key(&link));
+
+        std::fs::write(&target, b"new").unwrap();
+        event_loop.handle_inotify();
+        let paths: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .flat_map(|event| event.paths)
+            .collect();
+        assert!(
+            paths.iter().all(|path| path != &link),
+            "an unfollowed link must not report the target's writes: {paths:?}"
+        );
     }
 
     #[test]
