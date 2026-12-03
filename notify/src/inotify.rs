@@ -535,6 +535,10 @@ impl EventLoop {
         while let Ok(msg) = self.event_loop_rx.try_recv() {
             match msg {
                 EventLoopMsg::AddWatch(path, config, tx) => {
+                    // Handle the queued events first. A parent reports a removed entry by its
+                    // name alone, so a removal still in the queue would end the watch that this
+                    // request adds for a new entry at the same path.
+                    self.handle_inotify();
                     let _ = tx.send(self.add_watch(path, config, true, /*report_created*/ false));
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
@@ -545,6 +549,8 @@ impl EventLoop {
                     let (events_tx, events_rx) = unbounded();
                     let event_handler =
                         std::mem::replace(&mut self.event_handler, Box::new(events_tx));
+                    // Handle the queued events before the batch, as for a single watch.
+                    self.handle_inotify();
                     let mut ops = ops.into_iter();
                     let mut result = Ok(());
                     let mut applied = 0;
@@ -3621,6 +3627,62 @@ mod tests {
         watched.sort();
         assert_eq!(watched, [logs.clone(), logs.join("new")]);
         assert_eq!(event_loop.paths.len(), 2);
+    }
+
+    // https://github.com/notify-rs/notify/issues/1124
+    #[test]
+    fn a_watch_request_handles_the_queued_removal_of_a_replaced_directory_first() {
+        for batch in [false, true] {
+            let tmpdir = tempfile::tempdir().unwrap();
+            let parent = tmpdir.path().to_path_buf();
+            let dir = parent.join("dir");
+            std::fs::create_dir(&dir).unwrap();
+
+            let (mut event_loop, rx) = test_event_loop_with_events();
+            watch(&mut event_loop, &parent, non_recursive_watch());
+            watch(&mut event_loop, &dir, non_recursive_watch());
+
+            std::fs::remove_dir(&dir).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            // The request arrives before the loop has read that the parent lost the old directory.
+            if batch {
+                let (tx, reply) = crate::unbounded();
+                let op = crate::PathOp::watch_non_recursive(&dir);
+                event_loop
+                    .event_loop_tx
+                    .send(super::EventLoopMsg::UpdatePaths(
+                        vec![(op, Ok(dir.clone()))],
+                        tx,
+                    ))
+                    .unwrap();
+                event_loop.handle_messages();
+                reply.recv().unwrap().unwrap();
+            } else {
+                let (tx, reply) = crate::unbounded();
+                event_loop
+                    .event_loop_tx
+                    .send(super::EventLoopMsg::AddWatch(
+                        WatchPath::new(&dir, None).unwrap(),
+                        non_recursive_watch(),
+                        tx,
+                    ))
+                    .unwrap();
+                event_loop.handle_messages();
+                reply.recv().unwrap().unwrap();
+            }
+            event_loop.handle_inotify();
+            rx.try_iter().for_each(drop);
+
+            let file = dir.join("file");
+            std::fs::write(&file, "").unwrap();
+            event_loop.handle_inotify();
+            assert!(
+                rx.try_iter()
+                    .map(Result::unwrap)
+                    .any(|event| event.kind.is_create() && event.paths == [file.clone()]),
+                "batch: {batch}"
+            );
+        }
     }
 
     /// A walk reports the directories it could not watch and carries on, so watching the same
