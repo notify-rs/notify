@@ -2115,11 +2115,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("root");
         let child = root.join("child");
-        std::fs::create_dir_all(&child)?;
-        std::fs::create_dir(root.join("sibling"))?;
-        std::os::unix::fs::symlink(&root, child.join("back"))?;
+        let sibling = root.join("sibling");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&sibling)?;
+        std::fs::create_dir(&outside)?;
+        std::os::unix::fs::symlink(&outside, &child)?;
+        std::os::unix::fs::symlink(&root, outside.join("back"))?;
 
-        // This event loop follows links. Only the walk of the child can follow the link back.
+        // From `root`, `back` is a loop. From `child`, the walk starts at `outside`
+        // and can reach `sibling` through `back`.
         let (mut event_loop, _rx) = recording_event_loop();
         event_loop.add_watch(WatchPath::new(&root, None)?, true, true)?;
         assert!(!event_loop.watches.contains_key(&child.join("back")));
@@ -2129,6 +2133,7 @@ mod tests {
         event_loop.unwatch(child.clone())?;
 
         assert!(!event_loop.watches[&child].is_user_watch);
+        assert!(event_loop.watches.contains_key(&sibling));
         for path in ["back", "back/sibling"] {
             assert!(
                 !event_loop.watches.contains_key(&child.join(path)),

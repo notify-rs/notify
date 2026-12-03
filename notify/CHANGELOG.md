@@ -2,10 +2,12 @@
 
 ## unreleased
 
+- DEPS: upgrade `windows-sys` to 0.101
 - FIX: [macOS] an idle `FsEventWatcher` no longer wakes its runloop thread twice a second: `stop()` signals a runloop source that stops the runloop from inside, so the runloop waits without a timeout and a stop sent before it is entered is still not lost [#1127]
 - FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
 - FIX: [inotify, kqueue] keep watching the new entries of a non-recursively watched directory that a recursive watch still covers, when `unwatch` removes another recursive watch above both
 - FIX: [inotify] drop the watch below a followed symbolic link that a rename replaces, so the changes of its old target are no longer reported under its path
+- FIX: [inotify] keep the watch of a just-recreated path when its parent is also watched
 
 [#1120]: https://github.com/notify-rs/notify/pull/1120
 [#1127]: https://github.com/notify-rs/notify/pull/1127
