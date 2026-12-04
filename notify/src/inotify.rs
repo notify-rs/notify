@@ -112,7 +112,8 @@ struct EventLoop {
     /// without scanning every watch.
     watch_paths: BTreeSet<PathBuf>,
     /// Explicit non-dereferenced non-directory watches that recursive walks must skip.
-    walk_barriers: HashSet<PathBuf>,
+    /// A walk holds the set it began with, so only a change during a walk copies the set.
+    walk_barriers: Arc<HashSet<PathBuf>>,
     /// inotify descriptor -> the paths in `watches` that use it, in the order they were added.
     /// Symlinks and hard links let several paths name one inode, and inotify returns the same
     /// descriptor for all of them.
@@ -409,7 +410,7 @@ impl EventLoop {
             event_handler,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
-            walk_barriers: HashSet::new(),
+            walk_barriers: Arc::default(),
             paths: HashMap::new(),
             rename_events: Vec::new(),
             pending_events: Vec::new(),
@@ -928,16 +929,8 @@ impl EventLoop {
             }
         }
 
-        // A new directory below a directory that thousands of symlinks reach is walked once for
-        // each path of that directory. The walks do not add user watches, so the barriers stay
-        // the same.
-        let barriers = if add_watches.is_empty() {
-            HashSet::new()
-        } else {
-            self.walk_barriers.clone()
-        };
         for (path, report_created) in add_watches {
-            if let Err(err) = self.add_discovered_dir(path, &barriers, report_created) {
+            if let Err(err) = self.add_discovered_dir(path, report_created) {
                 match WalkFailure::of(&err.kind) {
                     WalkFailure::Skip => {}
                     WalkFailure::Report => self.event_handler.handle_event(Err(err)),
@@ -1115,19 +1108,15 @@ impl EventLoop {
     }
 
     /// Walks a directory that appeared below a recursive watch.
-    fn add_discovered_dir(
-        &mut self,
-        path: WatchPath,
-        barriers: &HashSet<PathBuf>,
-        report_created: bool,
-    ) -> Result<()> {
+    fn add_discovered_dir(&mut self, path: WatchPath, report_created: bool) -> Result<()> {
+        let barriers = self.walk_barriers.clone();
         // The walk starts below the recursive watch that covers `path`. A link back to a directory
         // above `path` is a loop, as it is in a walk of the whole watch.
         let entries = walk_dirs(
             path.absolute.clone(),
             path.clone(),
             self.follow_links,
-            barriers,
+            &barriers,
             walked_ancestors(&path.absolute, &self.watches),
         );
         self.add_watches_for_paths(path, entries, true, true, false, report_created)
@@ -1521,10 +1510,11 @@ impl EventLoop {
         let is_barrier = watch.is_walk_barrier();
         let descriptor = watch.watch_descriptor.clone();
         let previous = self.watches.insert(path.clone(), watch);
+        // `make_mut` copies the set while a walk holds it, so call it only for a change.
         if is_barrier {
-            self.walk_barriers.insert(path.clone());
-        } else if previous.is_some() {
-            self.walk_barriers.remove(&path);
+            Arc::make_mut(&mut self.walk_barriers).insert(path.clone());
+        } else if previous.is_some() && self.walk_barriers.contains(&path) {
+            Arc::make_mut(&mut self.walk_barriers).remove(&path);
         }
         match previous {
             Some(previous) if previous.watch_descriptor == descriptor => return,
@@ -1551,7 +1541,7 @@ impl EventLoop {
             if let Some(watch) = self.watches.remove(&path) {
                 self.watch_paths.remove(&path);
                 if watch.is_walk_barrier() {
-                    self.walk_barriers.remove(&path);
+                    Arc::make_mut(&mut self.walk_barriers).remove(&path);
                 }
                 forgotten.push((watch.watch_descriptor.clone(), path));
                 removed.push(watch);
@@ -1619,7 +1609,7 @@ impl EventLoop {
             }
             self.watches.clear();
             self.watch_paths.clear();
-            self.walk_barriers.clear();
+            self.walk_barriers = Arc::default();
             self.paths.clear();
         }
         Ok(())
