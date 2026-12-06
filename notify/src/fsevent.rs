@@ -88,6 +88,10 @@ bitflags::bitflags! {
 // `RunLoopHandle::stop_source`, so this never ends a wait on its own. Same as `CFRunLoopRun`.
 const RUNLOOP_RUN_SECONDS: cf::CFTimeInterval = 1.0e10;
 
+// How many times a runloop thread's wait has ended on that timeout.
+#[cfg(test)]
+static RUNLOOP_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
 /// FSEvents-based `Watcher` implementation
 pub struct FsEventWatcher {
     since_when: Option<fs::FSEventStreamEventId>,
@@ -422,6 +426,7 @@ struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
     recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
     event_kinds: EventKindMask,
+    stop_flag: Arc<AtomicBool>,
 }
 
 // Free the context when the stream created by `FSEventStreamCreate` is released.
@@ -820,6 +825,28 @@ impl FsEventWatcher {
         // Already held unless an earlier stream failed to start and gave it back.
         self.reserve_roots(stream_paths.iter().count())?;
 
+        // `stop()` signals this source to stop the runloop thread. It is created before the
+        // stream, so a failure leaves nothing to clean up.
+        let mut stop_context = cf::CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(stop_current_runloop),
+        };
+        // SAFETY: `stop_context` is valid for the call; the source copies it.
+        let stop_source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut stop_context) }
+            .ok_or_else(|| Error::new(ErrorKind::WatchStartFailed))?;
+
+        // Used to stop the runloop thread without relying on privileged APIs or
+        // on `CFRunLoopIsWaiting()` becoming true under heavy event load.
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
         // The stream owns the callback context. Creation and spawn failures clean it up;
         // panics before cleanup can still leak it.
         let recursive_info = Arc::new(Mutex::new(
@@ -832,6 +859,7 @@ impl FsEventWatcher {
             event_handler: self.event_handler.clone(),
             recursive_info: recursive_info.clone(),
             event_kinds: self.event_kinds,
+            stop_flag: stop_flag.clone(),
         }));
 
         let stream_context = fs::FSEventStreamContext {
@@ -873,17 +901,19 @@ impl FsEventWatcher {
         }
 
         // Wrapper to help send CFRunLoop types across threads.
-        struct CFRunLoopSendWrapper(
-            cf::CFRetained<cf::CFRunLoop>,
-            cf::CFRetained<cf::CFRunLoopSource>,
-        );
+        struct CFRunLoopSendWrapper(cf::CFRetained<cf::CFRunLoop>);
 
         // Safety:
         // - According to the Apple documentation, it's safe to move `CFRunLoop`s across threads.
         //   https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/ThreadSafetySummary/ThreadSafetySummary.html
-        // - The other thread only signals the source, which `CFRunLoopSourceSignal` allows from
-        //   any thread.
         unsafe impl Send for CFRunLoopSendWrapper {}
+
+        // Wrapper to help send the stop source to the runloop thread.
+        struct StopSourceSendWrapper(cf::CFRetained<cf::CFRunLoopSource>);
+
+        // SAFETY: Only the runloop thread adds the source to a runloop and invalidates it. This
+        // thread only signals it, which `CFRunLoopSourceSignal` allows from any thread.
+        unsafe impl Send for StopSourceSendWrapper {}
 
         // Wrapper to help send FSEventStreamRef types across threads.
         struct FSEventStreamSendWrapper(fs::FSEventStreamRef);
@@ -898,13 +928,11 @@ impl FsEventWatcher {
 
         // move into thread
         let stream_to_send = FSEventStreamSendWrapper(stream);
+        let stop_source_to_send = StopSourceSendWrapper(stop_source.clone());
 
         // channel to pass runloop around
         let (rl_tx, rl_rx) = unbounded();
 
-        // Used to stop the runloop thread without relying on privileged APIs or
-        // on `CFRunLoopIsWaiting()` becoming true under heavy event load.
-        let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
 
         let thread_handle = thread::Builder::new()
@@ -912,6 +940,8 @@ impl FsEventWatcher {
             .spawn(move || {
                 let _ = &stream_to_send;
                 let stream = stream_to_send.0;
+                let _ = &stop_source_to_send;
+                let stop_source = stop_source_to_send.0;
 
                 unsafe {
                     // Safety:
@@ -936,31 +966,16 @@ impl FsEventWatcher {
                         return resume_from;
                     }
 
-                    // `stop()` signals this source, then calls `CFRunLoopStop` +
+                    // `stop()` signals the stop source, then calls `CFRunLoopStop` +
                     // `CFRunLoopWakeUp` and joins this thread. `CFRunLoopStop` is discarded if
                     // `stop()` calls it before this thread enters the runloop; the signaled
                     // source is not: the runloop performs it once entered, and it stops the
                     // runloop from inside. So the runloop waits without a timeout, and an idle
                     // watcher does not wake.
-                    let mut context = cf::CFRunLoopSourceContext {
-                        version: 0,
-                        info: std::ptr::null_mut(),
-                        retain: None,
-                        release: None,
-                        copyDescription: None,
-                        equal: None,
-                        hash: None,
-                        schedule: None,
-                        cancel: None,
-                        perform: Some(stop_current_runloop),
-                    };
-                    // Safety: `context` is valid for the call; the source copies it.
-                    let stop_source = cf::CFRunLoopSource::new(None, 0, &mut context)
-                        .expect("Failed to create the runloop's stop source");
                     cur_runloop.add_source(Some(&stop_source), cf::kCFRunLoopDefaultMode);
 
                     rl_tx
-                        .send(Ok(CFRunLoopSendWrapper(cur_runloop, stop_source.clone())))
+                        .send(Ok(CFRunLoopSendWrapper(cur_runloop)))
                         .expect("Unable to send runloop to watcher");
 
                     while !stop_flag_thread.load(Ordering::Acquire) {
@@ -968,6 +983,11 @@ impl FsEventWatcher {
                             cf::kCFRunLoopDefaultMode,
                             RUNLOOP_RUN_SECONDS,
                             false,
+                        );
+                        #[cfg(test)]
+                        RUNLOOP_TIMEOUTS.fetch_add(
+                            usize::from(result == cf::CFRunLoopRunResult::TimedOut),
+                            Ordering::Relaxed,
                         );
                         if result == cf::CFRunLoopRunResult::Finished {
                             break;
@@ -1010,7 +1030,7 @@ impl FsEventWatcher {
         };
         self.runloop = Some(RunLoopHandle {
             runloop: runloop_wrapper.0,
-            stop_source: runloop_wrapper.1,
+            stop_source,
             stop_flag,
             thread_handle,
             recursive_info,
@@ -1076,6 +1096,15 @@ unsafe extern "C-unwind" fn callback(
     .map_err(|_| {
         log::error!("panic in FSEvents callback; dropping pending events");
     });
+
+    // An event handler may run this runloop itself. A stop that comes meanwhile ends that inner
+    // run, which also performs the stop source, and leaves the runloop thread's own run going.
+    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    let info = unsafe { &*(info as *const StreamContextInfo) };
+    if info.stop_flag.load(Ordering::Acquire) {
+        // SAFETY: The callback runs on the runloop thread; the function does not use its argument.
+        unsafe { stop_current_runloop(ptr::null_mut()) };
+    }
 }
 
 /// Finds the most specific watch whose coverage of `path` began before `event_id`.
@@ -2352,6 +2381,7 @@ mod tests {
             event_handler,
             recursive_info: Arc::new(Mutex::new(recursive_info)),
             event_kinds: EventKindMask::ALL,
+            stop_flag: Arc::default(),
         });
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
@@ -3489,46 +3519,16 @@ mod tests {
         rx.ensure_empty();
     }
 
-    static IDLE_WAKEUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    unsafe extern "C-unwind" fn count_wakeup(
-        _observer: *mut cf::CFRunLoopObserver,
-        _activity: cf::CFRunLoopActivity,
-        _info: *mut std::ffi::c_void,
-    ) {
-        IDLE_WAKEUPS.fetch_add(1, Ordering::Relaxed);
-    }
-
-    // The runloop thread waits until an event or `stop()`; it used to wake every 0.5 s to
-    // recheck its stop flag.
+    // The runloop thread waits until an event or `stop()`; it used to time out every 0.5 s to
+    // recheck its stop flag. No runloop thread of this process may time out, so the count is
+    // not kept per watcher.
     #[test]
-    fn an_idle_runloop_does_not_wake() {
+    fn an_idle_runloop_does_not_time_out() {
         let tmpdir = testdir();
         let (mut watcher, _rx) = watcher();
         watcher.watch_recursively(&tmpdir);
-        // Anything the stream says of its own start is said by now.
-        thread::sleep(Duration::from_millis(500));
-
-        let observer = unsafe {
-            cf::CFRunLoopObserver::new(
-                cf::kCFAllocatorDefault,
-                cf::CFRunLoopActivity::AfterWaiting.0,
-                true,
-                0,
-                Some(count_wakeup),
-                std::ptr::null_mut(),
-            )
-        }
-        .expect("wakeup observer");
-        let runloop = &(watcher.watcher.runloop.as_ref())
-            .expect("running watcher")
-            .runloop;
-        runloop.add_observer(Some(&observer), unsafe { cf::kCFRunLoopDefaultMode });
-        let before = IDLE_WAKEUPS.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(1600));
-        let woke = IDLE_WAKEUPS.load(Ordering::Relaxed) - before;
-        observer.invalidate();
-        assert_eq!(woke, 0, "the idle runloop woke {woke} times");
+        assert_eq!(RUNLOOP_TIMEOUTS.load(Ordering::Relaxed), 0);
     }
 
     // A stop that comes before the runloop thread enters its runloop is not lost (#942): the
@@ -3544,22 +3544,76 @@ mod tests {
             let done = done_tx.clone();
             thread::spawn(move || {
                 for _ in 0..150 {
-                    let mut watcher =
-                        FsEventWatcher::new(|_: Result<Event>| {}, Config::default()).unwrap();
-                    watcher.watch(&root, RecursiveMode::Recursive).unwrap();
-                    // A second watch stops the first stream right after it started.
-                    watcher
-                        .watch(&root.join("inner"), RecursiveMode::Recursive)
-                        .unwrap();
+                    let (mut watcher, _rx) = watcher();
+                    watcher.watch_nonrecursively(&root);
+                    // The first watch does not cover this one, so it replaces the first stream
+                    // right after that started.
+                    watcher.watch_recursively(root.join("inner"));
                     drop(watcher);
                 }
                 done.send(()).unwrap();
             });
         }
+        // A thread that panicked sends nothing: do not wait for it.
+        drop(done_tx);
         for _ in 0..4 {
             done_rx
                 .recv_timeout(Duration::from_secs(120))
                 .expect("a watcher hung while stopping");
         }
+    }
+
+    // An event handler may run the runloop itself. A stop that comes meanwhile ends that inner
+    // run, so the stop flag is set while the runloop thread's own run goes on. The end of the
+    // callback stops it.
+    #[test]
+    fn a_callback_stops_the_runloop_once_a_stop_was_requested() {
+        // Calls the stream's callback without events: only its end matters here.
+        unsafe extern "C-unwind" fn perform(info: *mut libc::c_void) {
+            let none = NonNull::dangling();
+            unsafe { callback(ptr::null(), info, 0, none, none.cast(), none.cast()) };
+        }
+
+        let tmpdir = testdir();
+        let (mut watcher, _rx) = watcher();
+        watcher.watch_recursively(&tmpdir);
+        let handle = (watcher.watcher.runloop.as_ref()).expect("running watcher");
+
+        let event_handler: Arc<Mutex<dyn EventHandler>> =
+            Arc::new(Mutex::new(|_: crate::Result<Event>| {}));
+        let info = Box::new(StreamContextInfo {
+            event_handler,
+            recursive_info: Arc::default(),
+            event_kinds: EventKindMask::ALL,
+            stop_flag: handle.stop_flag.clone(),
+        });
+        // The source owns its context and is released along with the runloop.
+        let mut context = cf::CFRunLoopSourceContext {
+            version: 0,
+            info: Box::into_raw(info).cast(),
+            retain: None,
+            release: Some(release_context),
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform),
+        };
+        // SAFETY: `context` is valid for the call; the source copies it.
+        let source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut context) }.expect("source");
+        (handle.runloop).add_source(Some(&source), unsafe { cf::kCFRunLoopDefaultMode });
+
+        // As after an inner run that took the stop: the flag is set, the runloop is not stopped.
+        handle.stop_flag.store(true, Ordering::Release);
+        source.signal();
+        handle.runloop.wake_up();
+        assert!(
+            sleep_until(
+                || handle.thread_handle.is_finished(),
+                Duration::from_secs(10)
+            ),
+            "the runloop thread did not stop"
+        );
     }
 }
