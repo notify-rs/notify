@@ -565,7 +565,7 @@ impl EventLoop {
                     } else {
                         None
                     };
-                let replaced_path = path.absolute.clone();
+                let replaced_path = walked_path(&path.absolute);
                 self.remove_watch(replaced_path.clone(), false)?;
                 // The watches that are added again below have new descriptors.
                 watch_count = self.watches.len();
@@ -752,6 +752,7 @@ impl EventLoop {
         let Some(root) = root else {
             return self.remove_watch(path, false);
         };
+        let path = walked_path(&path);
         // A path that cannot be examined keeps its watches: the recursive watch may need them.
         let is_link =
             |path: &PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
@@ -803,9 +804,10 @@ impl EventLoop {
     fn remove_watch(&mut self, path: PathBuf, remove_recursive: bool) -> Result<()> {
         log::trace!("removing kqueue watch: {}", path.display());
 
-        let watch = self
+        // The kqueue crate finds a path by the spelling it was added with, which is the key.
+        let (path, watch) = self
             .watches
-            .remove(&path)
+            .remove_entry(&path)
             .ok_or_else(Error::watch_not_found)?;
         self.watch_paths.remove(&path);
         self.kqueue
@@ -844,6 +846,12 @@ impl EventLoop {
         }
         Ok(())
     }
+}
+
+/// Spells `path` as the walk of a recursive watch above it does. With a trailing separator, the
+/// path of a link names the directory that the link points to.
+fn walked_path(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 fn map_walkdir_error(e: walkdir::Error) -> Error {
@@ -1858,6 +1866,34 @@ mod tests {
         Ok(())
     }
 
+    /// `watches` finds a path by its components, the kqueue crate by the string it was added
+    /// with.
+    #[test]
+    fn another_spelling_of_a_watched_path_removes_its_watches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir_all(dir.join("child")).unwrap();
+        let with_slash = dir.join("");
+        let mut event_loop = test_event_loop().unwrap();
+        let watch = |event_loop: &mut EventLoop, path: &Path, is_recursive| {
+            event_loop.add_watch(WatchPath::new(path, None).unwrap(), is_recursive, true)
+        };
+
+        watch(&mut event_loop, &with_slash, true).unwrap();
+        assert_eq!(event_loop.watches.len(), 2);
+        event_loop.unwatch(dir.clone()).unwrap();
+        assert!(event_loop.watches.is_empty());
+        assert!(event_loop.watch_paths.is_empty());
+
+        // Watching the path again with another mode replaces its watch.
+        watch(&mut event_loop, &with_slash, true).unwrap();
+        watch(&mut event_loop, &dir, false).unwrap();
+        assert_eq!(event_loop.watches.len(), 1);
+        assert!(!event_loop.watches[&dir].is_recursive);
+        event_loop.unwatch(with_slash).unwrap();
+        assert!(event_loop.watches.is_empty());
+    }
+
     /// The rename event of a replaced directory can still be pending when its path is watched
     /// again.
     #[test]
@@ -2020,6 +2056,41 @@ mod tests {
         assert!(!event_loop.watches.contains_key(&link.join("nested")));
 
         Ok(())
+    }
+
+    /// A trailing separator names the directory that a link points to, but the walk of the
+    /// recursive watch above the link names the link.
+    #[test]
+    fn a_link_with_a_trailing_separator_stays_a_link_for_the_recursive_watch_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let target = dir.path().join("target");
+        let link = root.join("link");
+        let nested = link.join("nested");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // This event loop does not follow links.
+        let mut event_loop = test_event_loop().unwrap();
+        let watch = |event_loop: &mut EventLoop, path: &Path, is_recursive| {
+            let path = WatchPath::new(path, None).unwrap();
+            event_loop.add_watch(path, is_recursive, true).unwrap();
+        };
+        watch(&mut event_loop, &root, true);
+        watch(&mut event_loop, &link, true);
+        assert!(event_loop.watches.contains_key(&nested));
+
+        watch(&mut event_loop, &link.join(""), false);
+        assert!(!event_loop.watches[&link].is_recursive);
+        assert!(!event_loop.watches.contains_key(&nested));
+
+        watch(&mut event_loop, &link, true);
+        assert!(event_loop.watches.contains_key(&nested));
+        event_loop.unwatch(link.join("")).unwrap();
+        assert!(!event_loop.watches[&link].is_user_watch);
+        assert!(!event_loop.watches[&link].is_recursive);
+        assert!(!event_loop.watches.contains_key(&nested));
     }
 
     #[test]
