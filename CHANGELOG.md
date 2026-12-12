@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- FIX: [dragonfly] correct the target OS name for kqueue and mio dependencies
+
 ## notify 8.2.2 (2026-11-08)
 
 - CHANGE: raise MSRV from 1.85 to 1.88 **breaking**
