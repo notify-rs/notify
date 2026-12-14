@@ -22,7 +22,7 @@ use inotify as inotify_sys;
 use inotify_sys::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use notify_types::event::EventKindMask;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{Metadata, metadata, read_dir, symlink_metadata};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
@@ -112,7 +112,8 @@ struct EventLoop {
     /// without scanning every watch.
     watch_paths: BTreeSet<PathBuf>,
     /// Explicit non-dereferenced non-directory watches that recursive walks must skip.
-    walk_barriers: HashSet<PathBuf>,
+    /// A walk holds the set it began with, so only a change during a walk copies the set.
+    walk_barriers: Arc<HashSet<PathBuf>>,
     /// inotify descriptor -> the paths in `watches` that use it, in the order they were added.
     /// Symlinks and hard links let several paths name one inode, and inotify returns the same
     /// descriptor for all of them.
@@ -407,6 +408,12 @@ fn event_targets(
     targets
 }
 
+/// `Listings` maps each directory that the walks of a batch read to the names of the entries
+/// that the walks visit in it. A directory is identified by its device, its inode and its change
+/// time. A directory that is deleted during a batch can pass its inode number to a new
+/// directory, and the two directories have different change times.
+type Listings = HashMap<(u64, u64, i64, i64), Vec<OsString>>;
+
 /// Queue `path` for removal, if it is watched and `descriptor` still matches its watch.
 #[inline]
 fn queue_watch_removal(
@@ -468,7 +475,7 @@ impl EventLoop {
             event_handler,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
-            walk_barriers: HashSet::new(),
+            walk_barriers: Arc::default(),
             paths: HashMap::new(),
             rename_events: Vec::new(),
             pending_events: Vec::new(),
@@ -1010,9 +1017,9 @@ impl EventLoop {
             }
         }
 
+        let mut listings = Listings::new();
         for (path, report_created) in add_watches {
-            let config = WatchPathConfig::new(RecursiveMode::Recursive);
-            if let Err(err) = self.add_watch(path, config, false, report_created) {
+            if let Err(err) = self.add_discovered_dir(path, &mut listings, report_created) {
                 match WalkFailure::of(&err.kind) {
                     WalkFailure::Skip => {}
                     WalkFailure::Report => self.event_handler.handle_event(Err(err)),
@@ -1168,19 +1175,13 @@ impl EventLoop {
         }
 
         let barriers = self.walk_barriers.clone();
-        // The walk of a new directory starts below the recursive watch that covers it. A link
-        // back to a directory above it is a loop, as it is in a walk of the whole watch.
-        let above = if watch_self {
-            Vec::new()
-        } else {
-            walked_ancestors(&path.absolute, &self.watches)
-        };
         let entries = walk_dirs(
             path.absolute.clone(),
             path.clone(),
             self.follow_links,
             &barriers,
-            above,
+            Vec::new(),
+            None,
         );
 
         self.add_watches_for_paths(
@@ -1202,10 +1203,32 @@ impl EventLoop {
             self.follow_links,
             &barriers,
             walked_ancestors(&path, &self.watches),
+            None,
         );
         self.add_watches_for_paths(
             root, entries, true, true, false, /*report_created*/ false,
         )
+    }
+
+    /// Walks a directory that appeared below a recursive watch.
+    fn add_discovered_dir(
+        &mut self,
+        path: WatchPath,
+        listings: &mut Listings,
+        report_created: bool,
+    ) -> Result<()> {
+        let barriers = self.walk_barriers.clone();
+        // The walk starts below the recursive watch that covers `path`. A link back to a directory
+        // above `path` is a loop, as it is in a walk of the whole watch.
+        let entries = walk_dirs(
+            path.absolute.clone(),
+            path.clone(),
+            self.follow_links,
+            &barriers,
+            walked_ancestors(&path.absolute, &self.watches),
+            Some(listings),
+        );
+        self.add_watches_for_paths(path, entries, true, true, false, report_created)
     }
 
     fn add_watches_for_paths<I>(
@@ -1607,10 +1630,11 @@ impl EventLoop {
         let is_barrier = watch.is_walk_barrier();
         let descriptor = watch.watch_descriptor.clone();
         let previous = self.watches.insert(path.clone(), watch);
+        // `make_mut` copies the set while a walk holds it, so call it only for a change.
         if is_barrier {
-            self.walk_barriers.insert(path.clone());
-        } else if previous.is_some() {
-            self.walk_barriers.remove(&path);
+            Arc::make_mut(&mut self.walk_barriers).insert(path.clone());
+        } else if previous.is_some() && self.walk_barriers.contains(&path) {
+            Arc::make_mut(&mut self.walk_barriers).remove(&path);
         }
         match previous {
             Some(previous) if previous.watch_descriptor == descriptor => return,
@@ -1637,7 +1661,7 @@ impl EventLoop {
             if let Some(watch) = self.watches.remove(&path) {
                 self.watch_paths.remove(&path);
                 if watch.is_walk_barrier() {
-                    self.walk_barriers.remove(&path);
+                    Arc::make_mut(&mut self.walk_barriers).remove(&path);
                 }
                 forgotten.push((watch.watch_descriptor.clone(), path));
                 removed.push(watch);
@@ -1705,11 +1729,54 @@ impl EventLoop {
             }
             self.watches.clear();
             self.watch_paths.clear();
-            self.walk_barriers.clear();
+            self.walk_barriers = Arc::default();
             self.paths.clear();
         }
         Ok(())
     }
+}
+
+/// Returns the names of the subdirectories of `path`, and with `follow_links` also the names
+/// of its symbolic links. The errors of the entries whose type cannot be read are added to
+/// `errors`.
+fn visited_entries(
+    path: &WatchPath,
+    root: &WatchPath,
+    follow_links: bool,
+    errors: &mut Vec<(PathBuf, Error)>,
+) -> crate::StdResult<Vec<OsString>, (PathBuf, Error)> {
+    let entries = read_dir(&path.absolute).map_err(|err| {
+        (
+            path.absolute.clone(),
+            Error::io_watch(err).add_path(path.requested.clone()),
+        )
+    })?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                errors.push((
+                    path.absolute.clone(),
+                    Error::io_watch(err).add_path(path.requested.clone()),
+                ));
+                continue;
+            }
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() || (follow_links && kind.is_symlink()) => {
+                names.push(entry.file_name());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                errors.push((
+                    entry.path(),
+                    Error::io_watch(err).add_path(root.child(entry.path()).requested),
+                ));
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// Yields the directories to watch below `from`, symlinks to non-directories when links are
@@ -1725,10 +1792,11 @@ fn walk_dirs(
     follow_links: bool,
     barriers: &HashSet<PathBuf>,
     above: Vec<PathBuf>,
+    mut listings: Option<&mut Listings>,
 ) -> impl Iterator<Item = crate::StdResult<WatchPath, (PathBuf, Error)>> {
     enum Step {
         Visit(WatchPath),
-        Read(WatchPath),
+        Read(WatchPath, (u64, u64, i64, i64)),
         Leave,
         Error(PathBuf, Error),
     }
@@ -1801,51 +1869,51 @@ fn walk_dirs(
                     ancestors.push(identity);
                     pending.push(Step::Leave);
                     // Yield the directory before reading its contents so its watch is installed first.
-                    pending.push(Step::Read(path.clone()));
+                    let key = (
+                        identity.0,
+                        identity.1,
+                        metadata.ctime(),
+                        metadata.ctime_nsec(),
+                    );
+                    pending.push(Step::Read(path.clone(), key));
                     return Some(Ok(path));
                 }
-                Step::Read(path) => {
-                    let entries = match read_dir(&path.absolute) {
-                        Ok(entries) => entries,
-                        Err(err) => {
-                            return Some(Err((
-                                path.absolute,
-                                Error::io_watch(err).add_path(path.requested),
-                            )));
+                Step::Read(path, key) => {
+                    // Each read of a directory makes inotify report an open and a close of the
+                    // directory. A walk reaches a directory once for each link to it, and a
+                    // batch walks a new directory once for each user watch that reports it, so
+                    // `listings` keeps the names of the first read.
+                    let cached = listings.as_deref().and_then(|listings| listings.get(&key));
+                    let mut read = None;
+                    let names = match cached {
+                        Some(names) => names,
+                        None => {
+                            let mut errors = Vec::new();
+                            let names =
+                                match visited_entries(&path, &root, follow_links, &mut errors) {
+                                    Ok(names) => names,
+                                    Err(err) => return Some(Err(err)),
+                                };
+                            pending.extend(
+                                errors
+                                    .into_iter()
+                                    .map(|(absolute, err)| Step::Error(absolute, err)),
+                            );
+                            read.insert(names)
                         }
                     };
                     let start = pending.len();
                     // Buffer paths, not directory handles, so deep trees do not exhaust descriptors.
-                    for entry in entries {
-                        let entry = match entry {
-                            Ok(entry) => entry,
-                            Err(err) => {
-                                pending.push(Step::Error(
-                                    path.absolute.clone(),
-                                    Error::io_watch(err).add_path(path.requested.clone()),
-                                ));
-                                continue;
-                            }
-                        };
-                        let absolute = entry.path();
-                        if barriers.contains(&absolute) {
-                            continue;
-                        }
-                        match entry.file_type() {
-                            Ok(kind) if kind.is_dir() || (follow_links && kind.is_symlink()) => {
-                                pending.push(Step::Visit(root.child(absolute)));
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                let path = root.child(absolute);
-                                pending.push(Step::Error(
-                                    path.absolute,
-                                    Error::io_watch(err).add_path(path.requested),
-                                ));
-                            }
+                    for name in names {
+                        let absolute = path.absolute.join(name);
+                        if !barriers.contains(&absolute) {
+                            pending.push(Step::Visit(root.child(absolute)));
                         }
                     }
                     pending[start..].reverse();
+                    if let (Some(listings), Some(names)) = (listings.as_deref_mut(), read) {
+                        listings.insert(key, names);
+                    }
                 }
                 Step::Leave => {
                     ancestors.pop();
@@ -2626,6 +2694,7 @@ mod tests {
             true,
             &barriers,
             Vec::new(),
+            None,
         );
         let mut watched = Vec::new();
         let mut failures = Vec::new();
@@ -2732,6 +2801,7 @@ mod tests {
             true,
             &barriers,
             Vec::new(),
+            None,
         );
         let mut watched = Vec::new();
         let mut failures = Vec::new();
@@ -2776,6 +2846,7 @@ mod tests {
                 follow_links,
                 &barriers,
                 Vec::new(),
+                None,
             );
             assert_eq!(entries.next().unwrap().unwrap().absolute, root);
             let first = entries.next().unwrap().unwrap().absolute;
@@ -3425,6 +3496,80 @@ mod tests {
 
         assert!(!event_loop.watches.contains_key(&root.join("link")));
         assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn a_new_directory_that_is_replaced_by_a_file_before_its_walk_is_not_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut event_loop = test_event_loop();
+        event_loop
+            .add_watch(
+                WatchPath::new(&root, None).unwrap(),
+                recursive_watch(),
+                true,
+                false,
+            )
+            .unwrap();
+
+        let path = root.join("dir");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        event_loop.handle_inotify();
+
+        assert!(!event_loop.watches.contains_key(&path));
+    }
+
+    fn drain_opens(event_loop: &mut EventLoop, rx: &mpsc::Receiver<crate::Result<Event>>) -> usize {
+        use notify_types::event::AccessKind;
+
+        drain_events(event_loop, rx)
+            .into_iter()
+            .filter(|event| matches!(event.kind, EventKind::Access(AccessKind::Open(_))))
+            .count()
+    }
+
+    #[test]
+    fn a_new_directory_that_several_links_reach_is_read_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+        drain_events(&mut event_loop, &rx);
+
+        let new = root.join("new");
+        std::fs::create_dir_all(new.join("target")).unwrap();
+        for link in ["a", "b", "c"] {
+            std::os::unix::fs::symlink("target", new.join(link)).unwrap();
+        }
+        // The walk of `new` reaches `target` by four paths, and reads `new` and `target` once
+        // each. inotify reports a read as an open on the watch of the directory and on the
+        // watch of its parent.
+        assert_eq!(drain_opens(&mut event_loop, &rx), 4);
+    }
+
+    #[test]
+    fn a_new_directory_that_two_watches_reach_is_read_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let target = first.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&target, second.join("link")).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &first, recursive_watch());
+        watch(&mut event_loop, &second, recursive_watch());
+        drain_events(&mut event_loop, &rx);
+
+        std::fs::create_dir(target.join("new")).unwrap();
+        // Each watch walks `new` under its own path, and the two walks read `new` once. inotify
+        // reports the read as an open on the watch of `new` and on the watch of `target`, and
+        // each watch reports both.
+        assert_eq!(drain_opens(&mut event_loop, &rx), 4);
     }
 
     #[test]
