@@ -277,7 +277,7 @@ jobs:
         if: matrix.target != 'wasm32-unknown-unknown'
         uses: taiki-e/install-action@v2.90.14
         with:
-          tool: wasmtime@49.0.3
+          tool: wasmtime@49.0.7
 
       # Watchers spawn threads, which these WASI targets do not support.
       - name: Run portable tests on WASI
