@@ -1774,8 +1774,9 @@ fn walk_dirs(
                 }
                 Step::Read(path, key) => {
                     // Each read of a directory makes inotify report an open and a close of the
-                    // directory. A batch can walk a new directory once for each of its paths,
-                    // so `listings` keeps the names that the first walk reads.
+                    // directory. A walk reaches a directory once for each link to it, and a
+                    // batch walks a new directory once for each user watch that reports it, so
+                    // `listings` keeps the names of the first read.
                     let cached = listings.as_deref().and_then(|listings| listings.get(&key));
                     let mut read = None;
                     let names = match cached {
@@ -3415,36 +3416,54 @@ mod tests {
         assert!(!event_loop.watches.contains_key(&path));
     }
 
-    #[test]
-    fn a_new_directory_that_several_links_reach_is_read_once() {
+    fn drain_opens(event_loop: &mut EventLoop, rx: &mpsc::Receiver<crate::Result<Event>>) -> usize {
         use notify_types::event::AccessKind;
 
+        drain_events(event_loop, rx)
+            .into_iter()
+            .filter(|event| matches!(event.kind, EventKind::Access(AccessKind::Open(_))))
+            .count()
+    }
+
+    #[test]
+    fn a_new_directory_that_several_links_reach_is_read_once() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
-        let target = root.join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        for link in ["a", "b", "c"] {
-            std::os::unix::fs::symlink(&target, root.join(link)).unwrap();
-        }
+        std::fs::create_dir(&root).unwrap();
         let (mut event_loop, rx) = test_event_loop_with_events();
-        event_loop
-            .add_watch(
-                WatchPath::new(&root, None).unwrap(),
-                recursive_watch(),
-                true,
-                false,
-            )
-            .unwrap();
+        watch(&mut event_loop, &root, recursive_watch());
+        drain_events(&mut event_loop, &rx);
+
+        let new = root.join("new");
+        std::fs::create_dir_all(new.join("target")).unwrap();
+        for link in ["a", "b", "c"] {
+            std::os::unix::fs::symlink("target", new.join(link)).unwrap();
+        }
+        // The walk of `new` reaches `target` by four paths, and reads `new` and `target` once
+        // each. inotify reports a read as an open on the watch of the directory and on the
+        // watch of its parent.
+        assert_eq!(drain_opens(&mut event_loop, &rx), 4);
+    }
+
+    #[test]
+    fn a_new_directory_that_two_watches_reach_is_read_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        let target = first.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&target, second.join("link")).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &first, recursive_watch());
+        watch(&mut event_loop, &second, recursive_watch());
         drain_events(&mut event_loop, &rx);
 
         std::fs::create_dir(target.join("new")).unwrap();
-        let opens = drain_events(&mut event_loop, &rx)
-            .into_iter()
-            .filter(|event| matches!(event.kind, EventKind::Access(AccessKind::Open(_))))
-            .count();
-        // The walks of `new` for the four paths of `target` read `new` once. inotify reports the
-        // read as an open of `new` on the watch of `new` and on the watch of `target`.
-        assert_eq!(opens, 2);
+        // Each watch walks `new` under its own path, and the two walks read `new` once. inotify
+        // reports the read as an open on the watch of `new` and on the watch of `target`, and
+        // each watch reports both.
+        assert_eq!(drain_opens(&mut event_loop, &rx), 4);
     }
 
     #[test]
