@@ -10,9 +10,11 @@
 - FIX: [kqueue] a trailing slash on a symbolic link no longer keeps the entries below it watched when links are not followed
 - FIX: [inotify] drop the watch below a followed symbolic link that a rename replaces, so the changes of its old target are no longer reported under its path
 - FIX: [inotify] keep the watch of a just-recreated path when its parent is also watched
+- PERF: [inotify] read a new directory below a recursive watch once, not once for each symbolic link or watch that leads to it [#1133]
 
 [#1120]: https://github.com/notify-rs/notify/pull/1120
 [#1127]: https://github.com/notify-rs/notify/pull/1127
+[#1133]: https://github.com/notify-rs/notify/pull/1133
 
 ## notify 9.0.0 (2026-11-21)
 
