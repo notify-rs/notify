@@ -500,9 +500,13 @@ pub trait Watcher {
         Self: Sized;
     /// Begin watching a new path.
     ///
-    /// If the `path` is a directory, `recursive_mode` will be evaluated. If `recursive_mode` is
-    /// `RecursiveMode::Recursive` events will be delivered for all files in that tree. Otherwise
-    /// only the directory and its immediate children will be watched.
+    /// When `path` is a directory, [`RecursiveMode::Recursive`] watches its descendants.
+    /// Otherwise, only the directory and its immediate children are watched.
+    ///
+    /// The inotify backend installs a watch on a new subdirectory after receiving the event
+    /// for that directory. Files created there before the watch is installed may not produce
+    /// creation events. If you need to discover files already present, scan a directory when it
+    /// is created or moved into the watched tree.
     ///
     /// If the `path` is a file, `recursive_mode` will be ignored and events will be delivered only
     /// for the file.
