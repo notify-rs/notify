@@ -2,6 +2,7 @@
 
 ## unreleased
 
+- DOC: Explain when recursive inotify watches can miss file creation events in new directories.
 - DEPS: upgrade `windows-sys` to 0.101
 - FIX: [macOS] an idle `FsEventWatcher` no longer wakes its runloop thread twice a second: `stop()` signals a runloop source that stops the runloop from inside, so the runloop waits without a timeout and a stop sent before it is entered is still not lost [#1127]
 - FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
