@@ -891,11 +891,9 @@ impl FsEventWatcher {
             )
         };
         if stream.is_null() {
-            // SAFETY: Apple documents `release` as called only when the stream is
-            // deallocated. No stream was created, so we still own the context.
-            unsafe {
-                release_context(context.cast());
-            }
+            // FSEventStreamCreate has already called the context's `release` (release_context)
+            // when it returns NULL: with an empty path array or a root longer than FSEvents takes,
+            // `release` runs once before the call returns. Releasing it here freed it twice.
             log::error!("FSEventStreamCreate returned NULL");
             return Err(Error::new(ErrorKind::WatchStartFailed));
         }
@@ -3615,5 +3613,24 @@ mod tests {
             ),
             "the runloop thread did not stop"
         );
+    }
+
+    #[test]
+    fn stream_create_failure_releases_the_context_once() {
+        // FSEventStreamCreate calls the context's `release` before it returns NULL: a root longer
+        // than FSEvents takes is one way to get there. Releasing it again freed the context twice.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let too_long = PathBuf::from(format!("/{}", "a".repeat(5000)));
+        watcher.watches.get_mut(&root).unwrap().cf_path = path_to_cfstring_ref(&too_long).unwrap();
+        for _ in 0..2 {
+            let error = watcher.restart().unwrap_err();
+            assert!(
+                matches!(error.kind, ErrorKind::WatchStartFailed),
+                "{error:?}"
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@
 - DEPS: upgrade `windows-sys` to 0.101
 - FIX: [macOS] an idle `FsEventWatcher` no longer wakes its runloop thread twice a second: `stop()` signals a runloop source that stops the runloop from inside, so the runloop waits without a timeout and a stop sent before it is entered is still not lost [#1127]
 - FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
+- FIX: [macOS] a watch whose stream `FSEventStreamCreate` refuses fails with `WatchStartFailed` and no longer frees the stream context twice, which crashed the process [#1143]
 - FIX: [inotify, kqueue] keep watching the new entries of a non-recursively watched directory that a recursive watch still covers, when `unwatch` removes another recursive watch above both
 - FIX: [kqueue] `unwatch` and `watch` accept another spelling of a watched path, such as `dir` for `dir/`
 - FIX: [kqueue] a trailing slash on a symbolic link no longer keeps the entries below it watched when links are not followed
@@ -15,6 +16,7 @@
 [#1120]: https://github.com/notify-rs/notify/pull/1120
 [#1127]: https://github.com/notify-rs/notify/pull/1127
 [#1133]: https://github.com/notify-rs/notify/pull/1133
+[#1143]: https://github.com/notify-rs/notify/issues/1143
 
 ## notify 9.0.0 (2026-11-21)
 
