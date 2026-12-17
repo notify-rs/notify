@@ -245,18 +245,18 @@ mod data {
                 self.follow_symlinks,
                 false,
             ) {
-                let event_kind = if let Some(old_path_data) = self.all_path_data.get_mut(&path) {
-                    let event_kind =
-                        PathData::compare_to_kind(Some(&*old_path_data), Some(&new_path_data));
+                let event_kinds = if let Some(old_path_data) = self.all_path_data.get_mut(&path) {
+                    let event_kinds =
+                        PathData::compare_to_kinds(Some(&*old_path_data), Some(&new_path_data));
                     *old_path_data = new_path_data;
-                    event_kind
+                    event_kinds
                 } else {
-                    let event_kind = PathData::compare_to_kind(None, Some(&new_path_data));
+                    let event_kinds = PathData::compare_to_kinds(None, Some(&new_path_data));
                     self.all_path_data.insert(path.clone(), new_path_data);
-                    event_kind
+                    event_kinds
                 };
 
-                if let Some(event_kind) = event_kind {
+                for event_kind in event_kinds {
                     let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
@@ -281,7 +281,7 @@ mod data {
             for path in disappeared_paths {
                 let old_path_data = self.all_path_data.remove(&path);
 
-                if let Some(event_kind) = PathData::compare_to_kind(old_path_data.as_ref(), None) {
+                for event_kind in PathData::compare_to_kinds(old_path_data.as_ref(), None) {
                     let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
@@ -434,42 +434,60 @@ mod data {
             }
         }
 
-        fn compare_to_kind(old: Option<&PathData>, new: Option<&PathData>) -> Option<EventKind> {
+        fn create_kind(&self) -> CreateKind {
+            if self.file_type.is_dir() {
+                CreateKind::Folder
+            } else if self.file_type.is_file() {
+                CreateKind::File
+            } else {
+                CreateKind::Other
+            }
+        }
+
+        fn remove_kind(&self) -> RemoveKind {
+            if self.file_type.is_dir() {
+                RemoveKind::Folder
+            } else if self.file_type.is_file() {
+                RemoveKind::File
+            } else {
+                RemoveKind::Other
+            }
+        }
+
+        fn compare_to_kinds(old: Option<&PathData>, new: Option<&PathData>) -> Vec<EventKind> {
             match (old, new) {
                 (Some(old), Some(new)) => {
+                    // An entry replaced by another type between scans was removed and
+                    // created, not modified: a directory has no data to change, and
+                    // creation/removal subscribers must not miss the replacement.
+                    if old.create_kind() != new.create_kind() {
+                        return vec![
+                            EventKind::Remove(old.remove_kind()),
+                            EventKind::Create(new.create_kind()),
+                        ];
+                    }
+
                     // Known only when both scans hashed the file: a read that failed or
                     // recovered says nothing about the contents.
                     let same_contents = old.hash.zip(new.hash).map(|(old, new)| old == new);
 
                     if same_contents == Some(false) || new.size != old.size {
-                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                        vec![EventKind::Modify(ModifyKind::Data(DataChange::Any))]
                     } else if new.mtime == old.mtime {
-                        None
+                        Vec::new()
                     } else if new.size.is_some() && same_contents.is_none() {
                         // The write time of a regular file cannot tell a write from a `touch`,
                         // so it is taken for a write unless the hashes rule that out.
-                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                        vec![EventKind::Modify(ModifyKind::Data(DataChange::Any))]
                     } else {
-                        Some(EventKind::Modify(ModifyKind::Metadata(
+                        vec![EventKind::Modify(ModifyKind::Metadata(
                             MetadataKind::WriteTime,
-                        )))
+                        ))]
                     }
                 }
-                (None, Some(new)) => Some(EventKind::Create(if new.file_type.is_dir() {
-                    CreateKind::Folder
-                } else if new.file_type.is_file() {
-                    CreateKind::File
-                } else {
-                    CreateKind::Other
-                })),
-                (Some(old), None) => Some(EventKind::Remove(if old.file_type.is_dir() {
-                    RemoveKind::Folder
-                } else if old.file_type.is_file() {
-                    RemoveKind::File
-                } else {
-                    RemoveKind::Other
-                })),
-                (None, None) => None,
+                (None, Some(new)) => vec![EventKind::Create(new.create_kind())],
+                (Some(old), None) => vec![EventKind::Remove(old.remove_kind())],
+                (None, None) => Vec::new(),
             }
         }
     }
@@ -592,8 +610,8 @@ mod data {
 
             for (old, new) in [(Some(1), None), (None, Some(1))] {
                 assert_eq!(
-                    PathData::compare_to_kind(Some(&path_data(old)), Some(&path_data(new))),
-                    None,
+                    PathData::compare_to_kinds(Some(&path_data(old)), Some(&path_data(new))),
+                    Vec::new(),
                     "old hash {old:?}, new hash {new:?}"
                 );
             }
@@ -1353,12 +1371,15 @@ mod tests {
             .watch(tmpdir.path(), RecursiveMode::NonRecursive)
             .expect("watch directory");
 
-        // Replace the file between scans. Even when modification events are filtered out,
+        // Replace the file between scans. The removal of the file is reported, and
         // the next scan must retain the new type for a later removal.
         fs::remove_file(&path).expect("remove file");
         fs::create_dir(&path).expect("replace with directory");
         watcher.poll_blocking().expect("poll replacement");
-        assert!(rx.try_iter().next().is_none());
+        assert_eq!(
+            rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone())]
+        );
 
         fs::remove_dir(&path).expect("remove directory");
         watcher.poll_blocking().expect("poll removal");
@@ -1366,6 +1387,51 @@ mod tests {
             rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
             [Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path)]
         );
+    }
+
+    #[test]
+    fn replacement_by_another_type_is_a_removal_and_a_creation() {
+        for compare_contents in [false, true] {
+            let tmpdir = testdir();
+            let path = tmpdir.path().join("entry");
+            fs::write(&path, "contents").expect("create file");
+
+            let (tx, rx) = mpsc::channel();
+            let config = Config::default()
+                .with_manual_polling()
+                .with_compare_contents(compare_contents)
+                .with_event_kinds(EventKindMask::CREATE | EventKindMask::REMOVE);
+            let mut watcher = PollWatcher::new(tx, config).expect("create watcher");
+            watcher
+                .watch(tmpdir.path(), RecursiveMode::NonRecursive)
+                .expect("watch directory");
+
+            // A file replaced by a directory between scans is not a data change
+            // to the file: subscribers to creations and removals must see both.
+            fs::remove_file(&path).expect("remove file");
+            fs::create_dir(&path).expect("replace with directory");
+            watcher.poll_blocking().expect("poll replacement");
+            assert_eq!(
+                rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [
+                    Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone()),
+                    Event::new(EventKind::Create(CreateKind::Folder)).add_path(path.clone()),
+                ],
+                "compare_contents={compare_contents}"
+            );
+
+            fs::remove_dir(&path).expect("remove directory");
+            fs::write(&path, "contents").expect("replace with file");
+            watcher.poll_blocking().expect("poll replacement");
+            assert_eq!(
+                rx.try_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                [
+                    Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(path.clone()),
+                    Event::new(EventKind::Create(CreateKind::File)).add_path(path),
+                ],
+                "compare_contents={compare_contents}"
+            );
+        }
     }
 
     #[test]
