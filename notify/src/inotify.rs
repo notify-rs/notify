@@ -239,6 +239,9 @@ struct EventTarget {
     user_watch: Option<PathBuf>,
     /// Whether the walk of a new directory at `path` reports the subdirectories that it finds.
     reports_subdirectories: bool,
+    /// Whether the watched path requested the event. A rename that it did not request leaves
+    /// the watches below it in place.
+    requested: bool,
     /// The user data of the watch that reports the event under `path`.
     user_data: Option<u64>,
 }
@@ -294,13 +297,19 @@ fn event_targets(
         .map(|(index, watched_path)| {
             let watch = &watches[watched_path];
             let user_watch = user_watches.get(index).copied().flatten();
-            // Only user watch roots request DELETE_SELF and MOVE_SELF. A shared descriptor
-            // can receive events requested by another path, so check this path's own mask.
-            // Recursive paths also request CREATE and move events for bookkeeping; the
-            // configured event kinds filter those before delivery.
-            let reported = (watched_paths.len() == 1 || reporters[&user_watch] == index)
-                && EventMask::from_bits_truncate(watch.watch_mask.bits())
-                    .contains(event.mask & (EventMask::DELETE_SELF | EventMask::MOVE_SELF));
+            // Only user watch roots request DELETE_SELF and MOVE_SELF, and only recursive
+            // paths request move events that the event kinds leave out. A descriptor keeps
+            // the events of every path that has used it, so check this path's own mask.
+            // The event kinds filter a CREATE that only another path requested.
+            let requested = EventMask::from_bits_truncate(watch.watch_mask.bits()).contains(
+                event.mask
+                    & (EventMask::DELETE_SELF
+                        | EventMask::MOVE_SELF
+                        | EventMask::MOVED_FROM
+                        | EventMask::MOVED_TO),
+            );
+            let reported =
+                requested && (watched_paths.len() == 1 || reporters[&user_watch] == index);
             let path = match event.name {
                 Some(name) => watched_path.join(name),
                 None => watched_path.clone(),
@@ -316,6 +325,7 @@ fn event_targets(
                     None
                 },
                 reports_subdirectories: false,
+                requested,
                 user_data: watch.metadata.user_data,
             }
         })
@@ -659,9 +669,10 @@ impl EventLoop {
                                     event_path,
                                     user_watch,
                                     reports_subdirectories,
+                                    requested,
                                     user_data,
                                 } = target;
-                                if event.mask.contains(EventMask::MOVED_FROM) {
+                                if event.mask.contains(EventMask::MOVED_FROM) && *requested {
                                     queue_watch_removal(
                                         path,
                                         None,
@@ -685,7 +696,7 @@ impl EventLoop {
 
                                         evs.push(event);
                                     }
-                                } else if event.mask.contains(EventMask::MOVED_TO) {
+                                } else if event.mask.contains(EventMask::MOVED_TO) && *requested {
                                     // A rename replaces the entry at its destination. When that
                                     // entry is a symlink to a directory, its path would otherwise
                                     // keep the watch of the old target.
@@ -2771,53 +2782,6 @@ mod tests {
         }
     }
 
-    // FIXME: FreeBSD 15.1 does not generate IN_IGNORED unless IN_DELETE_SELF was requested.
-    // Remove this ignore once CI uses a release containing the fix:
-    // https://cgit.freebsd.org/src/commit/?id=242c9c86c8cad6aa29bc1af9161d4f0eec45f29b
-    #[cfg_attr(
-        target_os = "freebsd",
-        ignore = "FreeBSD 15.1 does not generate IN_IGNORED unconditionally"
-    )]
-    #[test]
-    fn deleting_a_directory_that_a_walk_reached_through_a_link_is_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outer = tmp.path().join("outer");
-        let shared = tmp.path().join("shared");
-        std::fs::create_dir(&outer).unwrap();
-        std::fs::create_dir(&shared).unwrap();
-        std::os::unix::fs::symlink(&shared, outer.join("link")).unwrap();
-
-        let (mut event_loop, rx) = test_event_loop_with_events();
-        event_loop
-            .add_watch(
-                WatchPath::new(&shared, None).unwrap(),
-                non_recursive_watch(),
-                true,
-                false,
-            )
-            .unwrap();
-        // The walk reaches `shared` again through `outer/link` and adds the same inode.
-        event_loop
-            .add_watch(
-                WatchPath::new(&outer, None).unwrap(),
-                recursive_watch(),
-                true,
-                false,
-            )
-            .unwrap();
-
-        std::fs::remove_dir(&shared).unwrap();
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(50));
-            event_loop.handle_inotify();
-        }
-        let removed = rx
-            .try_iter()
-            .filter_map(Result::ok)
-            .any(|event| event.kind.is_remove());
-        assert!(removed, "deleting the watched directory must be reported");
-    }
-
     #[test]
     fn deleting_a_directory_shared_through_a_link_removes_every_path() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2828,7 +2792,7 @@ mod tests {
         let link = outer.join("link");
         std::os::unix::fs::symlink(&shared, &link).unwrap();
 
-        let (mut event_loop, rx) = test_event_loop_with_events();
+        let (mut event_loop, _rx) = test_event_loop_with_events();
         event_loop
             .add_watch(
                 WatchPath::new(&shared, None).unwrap(),
@@ -2858,14 +2822,6 @@ mod tests {
             remaining,
             [outer],
             "the deleted directory must not stay watched under any of its paths"
-        );
-        let removed = rx
-            .try_iter()
-            .filter_map(Result::ok)
-            .any(|event| event.kind.is_remove() && event.paths == [shared.clone()]);
-        assert!(
-            removed,
-            "the user watch of the deleted directory must report it under its own path"
         );
     }
 
@@ -2910,50 +2866,6 @@ mod tests {
             .collect();
         removed.sort();
         assert_eq!(removed, [first, second]);
-    }
-
-    #[test]
-    fn unwatching_a_shared_directory_stops_reporting_its_deletion() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outer = tmp.path().join("outer");
-        let shared = tmp.path().join("shared");
-        std::fs::create_dir(&outer).unwrap();
-        std::fs::create_dir(&shared).unwrap();
-        let link = outer.join("link");
-        std::os::unix::fs::symlink(&shared, &link).unwrap();
-
-        let (mut event_loop, rx) = test_event_loop_with_events();
-        event_loop
-            .add_watch(
-                WatchPath::new(&shared, None).unwrap(),
-                non_recursive_watch(),
-                true,
-                false,
-            )
-            .unwrap();
-        event_loop
-            .add_watch(
-                WatchPath::new(&outer, None).unwrap(),
-                recursive_watch(),
-                true,
-                false,
-            )
-            .unwrap();
-        event_loop.remove_watch(shared.clone(), false).unwrap();
-
-        // Only the user watch of `shared` requested `IN_DELETE_SELF`. `outer/link` itself still
-        // exists, so its deletion must not be reported.
-        std::fs::remove_dir(&shared).unwrap();
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(50));
-            event_loop.handle_inotify();
-        }
-        let removed: Vec<_> = rx
-            .try_iter()
-            .filter_map(Result::ok)
-            .filter(|event| event.kind.is_remove())
-            .collect();
-        assert!(removed.is_empty(), "{removed:?}");
     }
 
     #[test]
@@ -3236,6 +3148,68 @@ mod tests {
             .flat_map(|event| event.paths)
             .collect();
         assert_eq!(moved, [shared]);
+    }
+
+    #[test]
+    fn deleting_a_directory_that_a_walk_reached_through_a_link_is_reported() {
+        let (_tmp, outer, shared) = outer_with_a_link_to_shared();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &shared, non_recursive_watch());
+        // The walk reaches `shared` again through `outer/link` and adds the same inode.
+        watch(&mut event_loop, &outer, recursive_watch());
+
+        std::fs::remove_dir(&shared).unwrap();
+        let removed: Vec<_> = drain_events(&mut event_loop, &rx)
+            .into_iter()
+            .filter(|event| event.kind.is_remove())
+            .flat_map(|event| event.paths)
+            .collect();
+        assert_eq!(removed, [shared]);
+    }
+
+    #[test]
+    fn unwatching_a_shared_directory_stops_reporting_its_deletion() {
+        let (_tmp, outer, shared) = outer_with_a_link_to_shared();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &shared, non_recursive_watch());
+        watch(&mut event_loop, &outer, recursive_watch());
+        event_loop.remove_watch(shared.clone(), false).unwrap();
+
+        // Only the user watch of `shared` requested `IN_DELETE_SELF`. `outer/link` itself still
+        // exists, so its deletion must not be reported.
+        std::fs::remove_dir(&shared).unwrap();
+        let removed: Vec<_> = drain_events(&mut event_loop, &rx)
+            .into_iter()
+            .filter(|event| event.kind.is_remove())
+            .collect();
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn a_rename_that_a_path_did_not_request_keeps_the_watches_below_it() {
+        let (tmp, outer, shared) = outer_with_a_link_to_shared();
+        let first = shared.join("first");
+        let second = shared.join("second");
+        std::fs::write(&first, b"content").unwrap();
+        std::fs::write(&second, b"content").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let inotify = super::inotify_sys::Inotify::init().unwrap();
+        let config = Config::default().with_event_kinds(EventKindMask::MODIFY_DATA);
+        let mut event_loop = EventLoop::new(inotify, Box::new(tx), &config).unwrap();
+        watch(&mut event_loop, &outer, recursive_watch());
+        for path in [&shared, &first, &second] {
+            watch(&mut event_loop, path, non_recursive_watch());
+        }
+
+        // Only `outer/link` requests the move events of the directory, and its descriptor
+        // keeps them after `outer` is unwatched.
+        std::fs::rename(&first, tmp.path().join("first")).unwrap();
+        drain_events(&mut event_loop, &rx);
+        event_loop.unwatch(outer).unwrap();
+        std::fs::rename(&second, tmp.path().join("second")).unwrap();
+        drain_events(&mut event_loop, &rx);
+        assert!(event_loop.watches.contains_key(&first));
+        assert!(event_loop.watches.contains_key(&second));
     }
 
     #[test]
