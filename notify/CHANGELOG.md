@@ -2,20 +2,28 @@
 
 ## unreleased
 
+## notify 9.0.1 (2026-12-19)
+
 - DEPS: upgrade `windows-sys` to 0.101
 - FIX: [macOS] an idle `FsEventWatcher` no longer wakes its runloop thread twice a second: `stop()` signals a runloop source that stops the runloop from inside, so the runloop waits without a timeout and a stop sent before it is entered is still not lost [#1127]
 - FIX: [macOS] avoid late events for changes made right after the first `watch` [#1120]
-- FIX: [inotify, kqueue] keep watching the new entries of a non-recursively watched directory that a recursive watch still covers, when `unwatch` removes another recursive watch above both
-- FIX: [kqueue] `unwatch` and `watch` accept another spelling of a watched path, such as `dir` for `dir/`
-- FIX: [kqueue] a trailing slash on a symbolic link no longer keeps the entries below it watched when links are not followed
-- FIX: [inotify] drop the watch below a followed symbolic link that a rename replaces, so the changes of its old target are no longer reported under its path
-- FIX: [inotify] keep the watch of a just-recreated path when its parent is also watched
-- PERF: [inotify] read a new directory below a recursive watch once, not once for each symbolic link or watch that leads to it [#1133]
+- FIX: [inotify, kqueue] keep watching the new entries of a non-recursively watched directory that a recursive watch still covers, when `unwatch` removes another recursive watch above both [#1125]
+- FIX: [kqueue] `unwatch` and `watch` accept another spelling of a watched path, such as `dir` for `dir/` [#1135]
+- FIX: [kqueue] a trailing slash on a symbolic link no longer keeps the entries below it watched when links are not followed [#1135]
+- FIX: [inotify] drop the watch below a followed symbolic link that a rename replaces, so the changes of its old target are no longer reported under its path [#1085]
+- FIX: [inotify] keep the watch of a just-recreated path when its parent is also watched [#1128]
 - FIX: [inotify] report the deletion or rename of a watched directory that a recursive watch also reaches through a symbolic link [#1141]
+- PERF: [inotify] scan the watches for the links that stop a walk once per batch of events, not once for each new directory [#1126]
+- PERF: [inotify] read a new directory below a recursive watch once, not once for each symbolic link or watch that leads to it [#1133]
 
+[#1085]: https://github.com/notify-rs/notify/pull/1085
 [#1120]: https://github.com/notify-rs/notify/pull/1120
+[#1125]: https://github.com/notify-rs/notify/pull/1125
+[#1126]: https://github.com/notify-rs/notify/pull/1126
 [#1127]: https://github.com/notify-rs/notify/pull/1127
+[#1128]: https://github.com/notify-rs/notify/pull/1128
 [#1133]: https://github.com/notify-rs/notify/pull/1133
+[#1135]: https://github.com/notify-rs/notify/pull/1135
 [#1141]: https://github.com/notify-rs/notify/pull/1141
 
 ## notify 9.0.0 (2026-11-21)
