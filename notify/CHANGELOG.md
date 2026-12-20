@@ -2,6 +2,7 @@
 
 ## unreleased
 
+- FIX: [poll] report scan errors with the path as it was watched, such as a relative root
 - FIX: [inotify] report changes through a symlink to a file when watching its parent recursively, and follow directory and file symlinks created after the watch starts [#381]
 
 [#381]: https://github.com/notify-rs/notify/issues/381

@@ -319,53 +319,71 @@ mod data {
                 .follow_links(follow_symlinks)
                 .max_depth(Self::dir_scan_depth(is_recursive))
                 .into_iter()
-                .filter_map(move |entry_res| match entry_res {
-                    Ok(entry) => Some(entry),
-                    Err(err) => {
-                        log::warn!("walkdir error scanning {err:?}");
+                .filter_map(move |entry_res| {
+                    let entry = match entry_res {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            log::warn!("walkdir error scanning {err:?}");
 
-                        if let Some(io_error) = err.io_error() {
-                            // clone an io::Error, so we have to create a new one.
-                            let new_io_error = io::Error::new(io_error.kind(), err.to_string());
-                            data_builder
-                                .emitter
-                                .emit_io_err(new_io_error, err.path(), user_data);
-                        } else {
-                            let crate_err =
-                                crate::Error::new(crate::ErrorKind::Generic(err.to_string()));
-                            data_builder
-                                .emitter
-                                .emit(Err(crate_err.set_user_data_opt(user_data)));
-                        }
-                        None
-                    }
-                })
-                .filter_map(move |entry| match entry.metadata() {
-                    Ok(metadata) => {
-                        let path = entry.into_path();
-                        if is_initial {
-                            // emit initial scans
-                            if let Some(ref emitter) = data_builder.scan_emitter {
-                                emitter.borrow_mut().handle_event(Ok(reported_path(
-                                    &root,
-                                    &requested_root,
-                                    &path,
-                                )));
+                            if let Some(io_error) = err.io_error() {
+                                // clone an io::Error, so we have to create a new one.
+                                let new_io_error = io::Error::new(io_error.kind(), err.to_string());
+                                let path = err
+                                    .path()
+                                    .map(|path| Self::error_path(&root, &requested_root, path));
+                                data_builder
+                                    .emitter
+                                    .emit_io_err(new_io_error, path, user_data);
+                            } else {
+                                let crate_err =
+                                    crate::Error::new(crate::ErrorKind::Generic(err.to_string()));
+                                data_builder
+                                    .emitter
+                                    .emit(Err(crate_err.set_user_data_opt(user_data)));
                             }
+                            return None;
                         }
-                        let meta_path = MetaPath::from_parts_unchecked(path, metadata);
-                        let data_path = data_builder.build_path_data(&meta_path);
+                    };
+                    match entry.metadata() {
+                        Ok(metadata) => {
+                            let path = entry.into_path();
+                            if is_initial {
+                                // emit initial scans
+                                if let Some(ref emitter) = data_builder.scan_emitter {
+                                    emitter.borrow_mut().handle_event(Ok(reported_path(
+                                        &root,
+                                        &requested_root,
+                                        &path,
+                                    )));
+                                }
+                            }
+                            let meta_path = MetaPath::from_parts_unchecked(path, metadata);
+                            let data_path = data_builder.build_path_data(&meta_path);
 
-                        Some((meta_path.into_path(), data_path))
-                    }
-                    Err(e) => {
-                        // emit event.
-                        let path = entry.into_path();
-                        data_builder.emitter.emit_io_err(e, Some(path), user_data);
+                            Some((meta_path.into_path(), data_path))
+                        }
+                        Err(e) => {
+                            // emit event.
+                            let path = Self::error_path(&root, &requested_root, entry.into_path());
+                            data_builder.emitter.emit_io_err(e, Some(path), user_data);
 
-                        None
+                            None
+                        }
                     }
                 })
+        }
+
+        /// Spells the path of a failed entry as the watch does. The walk already does so when
+        /// the root was given as an absolute path.
+        fn error_path<P>(root: &Path, requested_root: &Path, path: P) -> PathBuf
+        where
+            P: AsRef<Path> + Into<PathBuf>,
+        {
+            if root == requested_root {
+                path.into()
+            } else {
+                reported_path(root, requested_root, path.as_ref())
+            }
         }
 
         fn dir_scan_depth(is_recursive: bool) -> usize {
@@ -1060,6 +1078,62 @@ mod tests {
 
             watcher.poll_blocking().expect("poll without changes");
             assert!(rx.try_recv().is_err(), "unchanged paths emitted an event");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_errors_spell_paths_as_the_watch_does() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let cwd = std::env::current_dir().expect("current directory");
+        for relative in [true, false] {
+            let tmpdir = tempfile::Builder::new()
+                .prefix("notify-relative-")
+                .tempdir_in(&cwd)
+                .expect("create directory");
+            let root = match relative {
+                true => tmpdir.path().strip_prefix(&cwd).expect("relative root"),
+                false => tmpdir.path(),
+            };
+            let link = root.join("link");
+            let locked = root.join("locked");
+            let file = locked.join("file");
+            fs::create_dir(&locked).expect("create directory");
+            fs::write(&file, "").expect("create file");
+
+            let (tx, rx) = mpsc::channel();
+            let mut watcher = PollWatcher::new(tx, Config::default().with_manual_polling())
+                .expect("create watcher");
+            watcher
+                .watch(root, RecursiveMode::Recursive)
+                .expect("watch directory");
+            let error_paths = || {
+                watcher.poll_blocking().expect("poll for errors");
+                rx.try_iter()
+                    .filter_map(Result::err)
+                    .flat_map(|error| error.paths)
+                    .collect::<Vec<_>>()
+            };
+
+            symlink("missing", &link).expect("create dangling symlink");
+            assert_eq!(error_paths(), [link.as_path()]);
+            fs::remove_file(&link).expect("remove symlink");
+
+            // The directory can be listed, but its entries cannot be examined.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o444))
+                .expect("lock directory");
+            let is_locked = fs::metadata(&file).is_err();
+            let paths = error_paths();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))
+                .expect("unlock directory");
+            // Root can examine them anyway.
+            if is_locked {
+                assert_eq!(paths, [file]);
+            }
+
+            fs::remove_dir_all(root).expect("remove root");
+            assert_eq!(error_paths(), [root]);
         }
     }
 
