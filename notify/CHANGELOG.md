@@ -2,6 +2,8 @@
 
 ## unreleased
 
+- FIX: [poll] report scan errors with the path as it was watched, such as a relative root
+
 ## notify 9.0.1 (2026-12-19)
 
 - DEPS: upgrade `windows-sys` to 0.101
