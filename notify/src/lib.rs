@@ -83,6 +83,17 @@
 //! until the replacement stream fits.
 //! [`Watcher::update_paths`] checks each operation and preserves successful earlier operations.
 //!
+//! FSEvents also opens a file descriptor for every component of a root's path, so a few deeply
+//! nested paths can use up the soft limit first. An operation that needs more descriptors than the
+//! process has left fails with [`ErrorKind::MaxFilesWatch`] too, and existing watches keep
+//! delivering events. [`Watcher::update_paths`] finds this out only after the last operation, so it
+//! then undoes the whole batch and returns all of it in [`UpdatePathsError::remaining`].
+//!
+//! Changing the watched paths replaces the FSEvents stream. If the new stream does not start, notify
+//! undoes the change and starts the previous one again. If that fails as well, for example because
+//! another thread has used up the descriptors in the meantime, existing watches stop and the
+//! operation fails with [`ErrorKind::WatcherStopped`].
+//!
 //! To watch more paths, raise `RLIMIT_NOFILE`, watch a common ancestor recursively, or
 //! use another backend. kqueue also has descriptor limits; [`PollWatcher`] avoids this limit.
 //!

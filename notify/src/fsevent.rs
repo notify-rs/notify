@@ -132,6 +132,11 @@ struct WatchInfo {
 // in this process must share the same count.
 static ACTIVE_FSEVENTS_PATHS: AtomicUsize = AtomicUsize::new(0);
 
+// Held from counting the free descriptors until the stream has opened its own, so that two
+// watchers do not both count on the same ones. Do not hold it while a stream stops: that waits for
+// the event handler, which may be changing the paths of another watcher.
+static STREAM_START: Mutex<()> = Mutex::new(());
+
 /// One watcher's share of the paths counted in [`ACTIVE_FSEVENTS_PATHS`].
 #[derive(Debug)]
 struct FseventsPathReservation {
@@ -192,6 +197,8 @@ struct RunLoopHandle {
     stop_flag: Arc<AtomicBool>,
     thread_handle: thread::JoinHandle<fs::FSEventStreamEventId>,
     recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
+    /// How many descriptors the stream holds, see [`stream_descriptors`].
+    descriptors: usize,
     /// The event ID the stream was created to start from.
     #[cfg(test)]
     since_when: fs::FSEventStreamEventId,
@@ -490,7 +497,10 @@ impl FsEventWatcher {
             self.set_watch(canonical_path, previous);
             return Err(err.add_path(path.into()));
         }
-        self.restart()
+        self.restart_or_undo(|watcher| {
+            watcher.set_watch(canonical_path, previous);
+        })
+        .map_err(|err| err.add_path(path.into()))
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
@@ -511,7 +521,17 @@ impl FsEventWatcher {
             self.set_watch(canonical_path, Some(entry));
             return Err(err.add_path(path.into()));
         }
-        self.restart()
+        let result = self.restart_or_undo(|watcher| {
+            watcher.set_watch(canonical_path.clone(), Some(entry));
+        });
+        if let Err(err) = &result
+            && matches!(err.kind, ErrorKind::WatcherStopped)
+        {
+            // Bringing the path back did not help. Remove it, so that paths can be removed until
+            // the rest starts.
+            self.set_watch(canonical_path, None);
+        }
+        result.map_err(|err| err.add_path(path.into()))
     }
 
     #[expect(
@@ -530,6 +550,8 @@ impl FsEventWatcher {
             .map(|(path, entry)| (path.clone(), (entry.device, entry.inode)))
             .collect();
         let mut roots = previous_roots.len();
+        let mut applied = Vec::with_capacity(ops.len());
+        let mut replaced = Vec::with_capacity(ops.len());
 
         let result = crate::update_paths(ops, |op| {
             let change = match &op {
@@ -564,6 +586,8 @@ impl FsEventWatcher {
                 return Err((op, err));
             }
             roots = roots + after - before;
+            applied.push(op);
+            replaced.push((canonical_path, previous));
             Ok(())
         });
 
@@ -587,21 +611,26 @@ impl FsEventWatcher {
             return result;
         }
 
-        match self.restart() {
-            Err(run_error) => match result {
-                Ok(()) => Err(crate::UpdatePathsError {
-                    source: run_error,
-                    origin: None,
-                    remaining: Default::default(),
-                }),
-                Err(path_op_error) => {
-                    log::error!(
-                        "Unable to run fsevents watcher after updating paths error: {run_error:?}"
-                    );
-                    Err(path_op_error)
-                }
-            },
+        let restarted = self.restart_or_undo(|watcher| {
+            for (path, previous) in replaced.into_iter().rev() {
+                watcher.set_watch(path, previous);
+            }
+        });
+        match restarted {
             Ok(()) => result,
+            Err(source) => {
+                // The whole batch was undone, so none of its operations count as applied.
+                let mut remaining = applied;
+                if let Err(err) = result {
+                    log::error!("Unable to apply every operation of the undone batch: {err:?}");
+                    remaining.extend(err);
+                }
+                Err(crate::UpdatePathsError {
+                    source,
+                    origin: None,
+                    remaining,
+                })
+            }
         }
     }
 
@@ -623,18 +652,79 @@ impl FsEventWatcher {
             })
     }
 
-    /// Replaces the stream after the caller has reserved its new roots.
-    fn restart(&mut self) -> Result<()> {
+    /// Refuses a stream for the current watches that needs more descriptors than the process can
+    /// open once the running stream is released. Returns how many the new stream needs.
+    fn check_descriptors(&self) -> Result<usize> {
+        // When descriptors run out while FSEvents opens the roots, it leaks one, and closes fd 0
+        // if three or more roots do not fit.
+        let needed = stream_descriptors(self.stream_roots().map(|(path, _)| path));
+        let Some((limit, open)) = soft_descriptor_limit().zip(open_descriptors()) else {
+            return Ok(needed);
+        };
+        let released = self
+            .runloop
+            .as_ref()
+            .map_or(0, |runloop| runloop.descriptors);
+        // `open` exceeds `limit` if the limit was lowered in the meantime.
+        let free = limit.saturating_sub(open.saturating_sub(released));
+        if needed > free {
+            log::error!(
+                "refusing to start an FSEvents stream: it needs {needed} file descriptors and \
+                 {free} are left. Raise RLIMIT_NOFILE, watch fewer or less deeply nested paths, \
+                 or use macos_kqueue."
+            );
+            return Err(Error::new(ErrorKind::MaxFilesWatch));
+        }
+        Ok(needed)
+    }
+
+    /// Replaces the stream after the caller has changed the watches and reserved the new roots.
+    ///
+    /// If the new stream does not start, `undo` takes back the change to the watches and the
+    /// previous stream is started again. That one resumes where it was stopped, so it also
+    /// delivers the events from in between.
+    fn restart_or_undo(&mut self, undo: impl FnOnce(&mut Self)) -> Result<()> {
+        // Refuse what cannot fit while the current stream still runs: once stopped, it might not
+        // start again either.
+        if self.is_running()
+            && let Err(err) = self.check_descriptors()
+        {
+            undo(self);
+            self.release_unused_roots();
+            return Err(err);
+        }
+
         self.stop();
         let result = self.run();
-        // The old stream is released: give back what the new one does not use.
+        if result.is_err() {
+            undo(self);
+            if let Err(err) = self.run() {
+                log::error!("Unable to start the previous FSEvents stream again: {err:?}");
+            }
+        }
+        self.finish_restart(result)
+    }
+
+    /// Replaces the error of a failed start if it leaves watched paths without a stream.
+    fn finish_restart(&mut self, result: Result<()>) -> Result<()> {
+        self.release_unused_roots();
+        if self.is_running() || self.watches.is_empty() {
+            return result;
+        }
+        result.map_err(|err| {
+            log::error!("The FSEvents watcher has stopped: {err:?}");
+            Error::new(ErrorKind::WatcherStopped)
+        })
+    }
+
+    /// Gives back the reserved roots that the current stream does not use.
+    fn release_unused_roots(&mut self) {
         let roots = if self.is_running() {
             self.stream_roots().count()
         } else {
             0
         };
         self.path_reservation.shrink_to(roots);
-        result
     }
 
     #[inline]
@@ -824,6 +914,10 @@ impl FsEventWatcher {
 
         // Already held unless an earlier stream failed to start and gave it back.
         self.reserve_roots(stream_paths.iter().count())?;
+        let _starting = STREAM_START
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let descriptors = self.check_descriptors()?;
 
         // `stop()` signals this source to stop the runloop thread. It is created before the
         // stream, so a failure leaves nothing to clean up.
@@ -1031,6 +1125,7 @@ impl FsEventWatcher {
             stop_flag,
             thread_handle,
             recursive_info,
+            descriptors,
             #[cfg(test)]
             since_when,
         });
@@ -1062,12 +1157,54 @@ fn resume_id(
 // A twelfth rather than a tenth: the edge also shifts with how many descriptors
 // the process already holds.
 fn fsevents_path_budget() -> Option<usize> {
+    Some(soft_descriptor_limit()? / 12)
+}
+
+fn soft_descriptor_limit() -> Option<usize> {
     let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
         return None;
     }
-    let soft = usize::try_from(limit.rlim_cur).ok()?;
-    Some(soft / 12)
+    usize::try_from(limit.rlim_cur).ok()
+}
+
+/// How many descriptors a stream over `roots` holds: two, and for each root two and one per path
+/// component. Measured on macOS 27; roots on the sealed system volume need fewer.
+fn stream_descriptors<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> usize {
+    let roots: usize = roots.map(|root| root.components().count() + 2).sum();
+    // Without roots, there is no stream.
+    if roots == 0 { 0 } else { roots + 2 }
+}
+
+/// How many descriptors this process has open, if that can be determined.
+fn open_descriptors() -> Option<usize> {
+    let list = |buffer: &mut [libc::proc_fdinfo]| {
+        let buffer_size = libc::c_int::try_from(size_of_val(buffer)).ok()?;
+        let buffer = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        // SAFETY: `buffer` is null or valid for writes of `buffer_size` bytes.
+        let size = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                buffer,
+                buffer_size,
+            )
+        };
+        let size = usize::try_from(size).ok().filter(|size| *size > 0)?;
+        Some(size / size_of::<libc::proc_fdinfo>())
+    };
+    // Without a buffer, this returns a size with room for descriptors opened in the meantime.
+    let capacity = list(&mut [])?;
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    list(&mut vec![empty; capacity])
 }
 
 unsafe extern "C-unwind" fn callback(
@@ -1363,6 +1500,7 @@ fn path_to_cfstring_ref(source: &Path) -> Option<cf::CFRetained<cf::CFString>> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::IntoRawFd;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -3207,6 +3345,18 @@ mod tests {
             }
         }
 
+        /// Directories nested so deeply that a few of them use up the descriptors, long
+        /// before their number reaches the path budget.
+        fn deep_dirs(&self, count: usize) -> Vec<PathBuf> {
+            (0..count)
+                .map(|i| {
+                    let path = self.root.join(format!("deep_{i}")).join("d/".repeat(30));
+                    std::fs::create_dir_all(&path).unwrap();
+                    path.canonicalize().unwrap()
+                })
+                .collect()
+        }
+
         fn dirs(&self, count: usize) -> Vec<PathBuf> {
             (0..count)
                 .map(|i| {
@@ -3488,6 +3638,307 @@ mod tests {
         assert_eq!(active_paths(), 0);
     }
 
+    fn assert_fd_0_is_open() {
+        // SAFETY: this only reads the descriptor's flags.
+        assert_ne!(
+            unsafe { libc::fcntl(0, libc::F_GETFD) },
+            -1,
+            "fd 0 is closed"
+        );
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_refused_deep_watch_keeps_existing_watches() {
+        let limit = RootLimit::new();
+        let dirs = limit.deep_dirs(12);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        let fitting = dirs
+            .iter()
+            .take_while(|dir| watcher.watch(dir, RecursiveMode::NonRecursive).is_ok())
+            .count();
+        assert!((1..=dirs.len() - 4).contains(&fitting), "{fitting}");
+        let before = watched(&watcher);
+        assert_eq!(before.len(), fitting);
+
+        for (i, refused) in dirs[fitting..].iter().enumerate() {
+            let path = dirs[0].join(format!("entry_{i}"));
+            std::fs::write(&path, "written before the stream is replaced").unwrap();
+            let config = WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(7);
+            let err = watcher.watch_with(refused, config).unwrap_err();
+            assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+            assert_eq!(err.paths, [refused.as_path()]);
+            assert_eq!(err.user_data(), Some(7));
+            assert_eq!(watched(&watcher), before);
+            assert_eq!(active_paths(), fitting);
+            assert_fd_0_is_open();
+            wait_for_path(&rx, &path);
+        }
+
+        // A refused path takes up nothing, so another one fits in place of a watched one.
+        watcher.unwatch(&dirs[0]).unwrap();
+        let added = dirs.last().unwrap();
+        watcher.watch(added, RecursiveMode::NonRecursive).unwrap();
+        let path = added.join("entry");
+        std::fs::write(&path, "watched").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_refused_deep_batch_is_undone() {
+        let limit = RootLimit::new();
+        let kept = &limit.dirs(1)[0];
+        let nested = kept.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let missing = limit.root.join("missing");
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        let config = |mode, id| WatchPathConfig::new(mode).with_user_data(id);
+        watcher
+            .watch_with(kept, config(RecursiveMode::Recursive, 1))
+            .unwrap();
+        let before = watched(&watcher);
+
+        let deep_dirs = limit.deep_dirs(12);
+        let ops = |fail_midway| {
+            let mut ops = vec![
+                PathOp::Watch(kept.clone(), config(RecursiveMode::NonRecursive, 2)),
+                PathOp::unwatch(kept),
+                PathOp::Watch(kept.clone(), config(RecursiveMode::NonRecursive, 3)),
+            ];
+            ops.extend(deep_dirs.iter().map(PathOp::watch_recursive));
+            if fail_midway {
+                ops.extend([PathOp::watch_recursive(&missing), PathOp::unwatch(kept)]);
+            }
+            ops
+        };
+
+        for fail_midway in [false, true] {
+            let err = watcher.update_paths(ops(fail_midway)).unwrap_err();
+            assert!(
+                matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+                "{err:?}"
+            );
+            assert!(err.origin.is_none(), "{err:?}");
+            assert_eq!(
+                format!("{:?}", err.remaining),
+                format!("{:?}", ops(fail_midway))
+            );
+            assert_eq!(watched(&watcher), before);
+            assert_eq!(active_paths(), 1);
+            assert_fd_0_is_open();
+
+            // Only the first, recursive watch reports this path.
+            let path = nested.join(format!("entry_{fail_midway}"));
+            std::fs::write(&path, "still recursive").unwrap();
+            assert_eq!(wait_for_path(&rx, &path).user_data(), Some(1));
+        }
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_refuses_to_uncover_deep_watches() {
+        let limit = RootLimit::new();
+        let children = limit.deep_dirs(12);
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        let mut ops = vec![PathOp::watch_recursive(&limit.root)];
+        ops.extend(children.iter().map(PathOp::watch_non_recursive));
+        watcher.update_paths(ops).unwrap();
+        let before = watched(&watcher);
+
+        let err = watcher.unwatch(&limit.root).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        assert_eq!(err.paths, [limit.root.as_path()]);
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), 1);
+        assert_fd_0_is_open();
+
+        let path = limit.root.join("entry");
+        std::fs::write(&path, "still watched").unwrap();
+        wait_for_path(&rx, &path);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_lowered_below_a_deep_stream_keeps_it_running() {
+        let limit = RootLimit::new();
+        let dirs = limit.deep_dirs(5);
+        let spare = &limit.dirs(1)[0];
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher
+            .update_paths(dirs.iter().map(PathOp::watch_non_recursive).collect())
+            .unwrap();
+        let thread_id = runloop_thread_id(&watcher);
+        let before = watched(&watcher);
+
+        // The number of paths is within the budget, but not even the current stream could start.
+        let _lowered = RestoreLimit::lower(80);
+        let watch = watcher.watch(spare, RecursiveMode::NonRecursive);
+        let unwatch = watcher.unwatch(&dirs[0]);
+        let batch = watcher.update_paths(vec![PathOp::unwatch(&dirs[0])]);
+        for err in [
+            watch.unwrap_err(),
+            unwatch.unwrap_err(),
+            batch.unwrap_err().source,
+        ] {
+            assert!(matches!(err.kind, ErrorKind::MaxFilesWatch), "{err:?}");
+        }
+        assert_eq!(runloop_thread_id(&watcher), thread_id);
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), dirs.len());
+        let path = dirs[0].join("entry");
+        // Unlike writing a file, this needs no descriptor.
+        std::fs::create_dir(&path).unwrap();
+        wait_for_path(&rx, &path);
+
+        // Removing enough paths at once still works, and so does removing the last one.
+        let (last, rest) = dirs.split_last().unwrap();
+        watcher
+            .update_paths(rest.iter().map(PathOp::unwatch).collect())
+            .unwrap();
+        let path = last.join("entry");
+        std::fs::write(&path, "still watched").unwrap();
+        wait_for_path(&rx, &path);
+        let _lowered = RestoreLimit::lower(1);
+        watcher.unwatch(last).unwrap();
+        assert!(!watcher.is_running());
+        assert_eq!(active_paths(), 0);
+    }
+
+    #[test]
+    #[ignore = "fills the process-wide path budget; run alone with --ignored --test-threads=1"]
+    fn root_limit_concurrent_starts_do_not_share_descriptors() {
+        let limit = RootLimit::new();
+        // One stream over these fits, but not two.
+        let dirs = limit.deep_dirs(5);
+        for _ in 0..20 {
+            let barrier = std::sync::Barrier::new(2);
+            let start = || {
+                let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+                barrier.wait();
+                let result =
+                    watcher.update_paths(dirs.iter().map(PathOp::watch_non_recursive).collect());
+                (watcher, result)
+            };
+            let (first, second) = thread::scope(|scope| {
+                let first = scope.spawn(start);
+                let second = scope.spawn(start);
+                (first.join().unwrap(), second.join().unwrap())
+            });
+
+            assert_fd_0_is_open();
+            assert_ne!(first.0.is_running(), second.0.is_running());
+            let err = first.1.and(second.1).unwrap_err();
+            assert!(
+                matches!(err.source.kind, ErrorKind::MaxFilesWatch),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// Makes FSEvents refuse every stream that includes the watch on `path`. It then closes fd 0,
+    /// which breaks any test that has a file open as fd 0 at that time.
+    fn refuse_watch(watcher: &mut FsEventWatcher, path: &Path) {
+        let refused = PathBuf::from(format!("/{}", "a".repeat(5000)));
+        watcher.watches.get_mut(path).unwrap().cf_path = path_to_cfstring_ref(&refused).unwrap();
+    }
+
+    /// Opens fd 0 again for the other tests.
+    fn reopen_fd_0() {
+        // This uses the lowest free descriptor.
+        let _ = std::fs::File::open("/dev/null").unwrap().into_raw_fd();
+        assert_fd_0_is_open();
+    }
+
+    #[test]
+    #[ignore = "closes fd 0; run alone with --ignored --test-threads=1"]
+    fn root_limit_stopped_watcher_is_reported_and_resumes() {
+        let limit = RootLimit::new();
+        let dirs = limit.dirs(4);
+        let [first, second, third, spare] = &dirs[..] else {
+            unreachable!()
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = FsEventWatcher::new(tx, Config::default()).unwrap();
+        watcher
+            .update_paths(dirs.iter().map(PathOp::watch_non_recursive).collect())
+            .unwrap();
+        let mut before = watched(&watcher);
+
+        // Neither the new stream nor the previous one starts. The path is removed all the same,
+        // as it is below, where the watcher has already stopped.
+        refuse_watch(&mut watcher, first);
+        refuse_watch(&mut watcher, second);
+        let err = watcher.unwatch(spare).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::WatcherStopped), "{err:?}");
+        assert_eq!(err.paths, [spare.as_path()]);
+        assert!(!watcher.is_running());
+        before.retain(|watched| watched.path != *spare);
+        assert_eq!(watched(&watcher), before);
+
+        // Nothing is added while the watcher does not start.
+        let err = watcher
+            .watch(spare, RecursiveMode::NonRecursive)
+            .unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::WatcherStopped), "{err:?}");
+        assert_eq!(err.paths, [spare.as_path()]);
+        let err = watcher
+            .update_paths(vec![PathOp::watch_non_recursive(spare)])
+            .unwrap_err();
+        assert!(
+            matches!(err.source.kind, ErrorKind::WatcherStopped),
+            "{err:?}"
+        );
+        assert_eq!(err.remaining.len(), 1);
+        assert!(!watcher.is_running());
+        assert_eq!(watched(&watcher), before);
+        assert_eq!(active_paths(), 0);
+
+        // Paths can be removed until the rest starts.
+        let err = watcher.unwatch(first).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::WatcherStopped), "{err:?}");
+        assert_eq!(err.paths, [first.as_path()]);
+        assert_eq!(watched(&watcher).len(), 2);
+        watcher.unwatch(second).unwrap();
+        assert_eq!(active_paths(), 1);
+        let path = third.join("entry");
+        std::fs::write(&path, "watched again").unwrap();
+        wait_for_path(&rx, &path);
+
+        drop(watcher);
+        reopen_fd_0();
+    }
+
+    #[test]
+    #[ignore = "closes fd 0; run alone with --ignored --test-threads=1"]
+    fn root_limit_refused_stream_releases_its_context_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let handler = Arc::new(());
+        let held = handler.clone();
+        let mut watcher =
+            FsEventWatcher::new(move |_| drop(held.clone()), Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+
+        refuse_watch(&mut watcher, &root);
+        watcher.stop();
+        for _ in 0..2 {
+            let error = watcher.run().unwrap_err();
+            assert!(
+                matches!(error.kind, ErrorKind::WatchStartFailed),
+                "{error:?}"
+            );
+        }
+
+        drop(watcher);
+        assert_eq!(Arc::strong_count(&handler), 1);
+        reopen_fd_0();
+    }
+
     #[test]
     fn rename_then_remove_remove_event_must_be_the_last_one() {
         let tmpdir = testdir();
@@ -3612,30 +4063,5 @@ mod tests {
             ),
             "the runloop thread did not stop"
         );
-    }
-
-    #[test]
-    fn a_stream_that_cannot_be_created_releases_its_context_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let handler = Arc::new(());
-        let held = handler.clone();
-        let mut watcher =
-            FsEventWatcher::new(move |_| drop(held.clone()), Config::default()).unwrap();
-        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
-
-        // FSEvents refuses a root this long.
-        let refused = PathBuf::from(format!("/{}", "a".repeat(5000)));
-        watcher.watches.get_mut(&root).unwrap().cf_path = path_to_cfstring_ref(&refused).unwrap();
-        for _ in 0..2 {
-            let error = watcher.restart().unwrap_err();
-            assert!(
-                matches!(error.kind, ErrorKind::WatchStartFailed),
-                "{error:?}"
-            );
-        }
-
-        drop(watcher);
-        assert_eq!(Arc::strong_count(&handler), 1);
     }
 }

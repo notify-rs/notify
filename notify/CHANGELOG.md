@@ -2,8 +2,11 @@
 
 ## unreleased
 
+- FEATURE: [macOS] add `ErrorKind::WatcherStopped` for a failed change that also stopped the existing watches
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
-- FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, for example because the process ran out of open files, instead of freeing the stream's context twice and crashing [#1143]
+- FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]
+- FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
+- FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
 
 [#1143]: https://github.com/notify-rs/notify/issues/1143
 
