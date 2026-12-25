@@ -42,6 +42,18 @@ pub enum ErrorKind {
     /// `FSEventStreamStart` returns `false`.
     /// This kind does not indicate whether retrying will succeed.
     WatchStartFailed,
+
+    /// Changing the watched paths failed, and the watcher could not go back to its previous state
+    /// either. It delivers no events until a later [`watch`](crate::Watcher::watch),
+    /// [`unwatch`](crate::Watcher::unwatch) or non-empty
+    /// [`update_paths`](crate::Watcher::update_paths) starts a stream again. One that fails with
+    /// another error may do so too, by going back to the previous paths.
+    ///
+    /// [`watched_paths`](crate::Watcher::watched_paths) still returns the paths that are watched
+    /// again then. `watch` and `update_paths` have changed nothing when they return this, but
+    /// `unwatch` has removed its path, so that paths can be removed until the rest can be watched
+    /// again. Only the FSEvents backend returns this.
+    WatcherStopped,
 }
 
 /// Notify error type.
@@ -163,6 +175,9 @@ impl fmt::Display for Error {
             ErrorKind::Io(ref err) => err.to_string(),
             ErrorKind::MaxFilesWatch => "OS file watch limit reached.".into(),
             ErrorKind::WatchStartFailed => "Failed to start watching.".into(),
+            ErrorKind::WatcherStopped => {
+                "Failed to change the watched paths, and the watcher has stopped.".into()
+            }
         };
 
         if self.paths.is_empty() {
