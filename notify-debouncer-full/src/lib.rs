@@ -1095,7 +1095,17 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
             .roots
             .binary_search_by(|root| root.path.as_path().cmp(path.as_path()))
         {
-            Ok(_) => return, // already registered
+            Ok(pos) => {
+                let root = &mut data.roots[pos];
+                if root.recursive_mode == recursive_mode {
+                    return; // already registered
+                }
+                root.recursive_mode = recursive_mode;
+                if recursive_mode == RecursiveMode::NonRecursive {
+                    // Rebuilding the cache would lose the old IDs of pending renames.
+                    return;
+                }
+            }
             Err(pos) => {
                 // `VecDeque::insert` is O(min(pos, len - pos))
                 data.roots.insert(
@@ -1115,21 +1125,16 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
         let mut data = self.data.inner.lock().unwrap();
         let path = path.as_ref();
 
-        // Unwatching a path only removes that watch, so roots nested under it are still
-        // watched and must keep their bookkeeping. Their cached IDs go away with the
-        // subtree drop below, so re-fingerprint each survivor afterwards.
-        let surviving_nested_roots: Vec<_> = data
-            .roots
-            .iter()
-            .filter(|root| root.path.starts_with(path) && root.path.as_path() != path)
-            .cloned()
-            .collect();
-
         data.roots.retain(|root| root.path.as_path() != path);
+        if data.recursive_mode(path) == RecursiveMode::Recursive {
+            return; // still covered by a root above
+        }
 
-        data.cache.remove_path(path);
-        for root in surviving_nested_roots {
-            data.cache.add_path(&root.path, root.recursive_mode);
+        // This also drops the IDs of nested roots, which are still watched, so add them again.
+        let DebounceDataInner { roots, cache, .. } = &mut *data;
+        cache.remove_path(path);
+        for root in roots.iter().filter(|root| root.path.starts_with(path)) {
+            cache.add_path(&root.path, root.recursive_mode);
         }
     }
 
@@ -3741,6 +3746,76 @@ mod tests {
             !grandchild_cached,
             "the non-recursive root does not watch the entries below its children"
         );
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::to_recursive(RecursiveMode::NonRecursive, RecursiveMode::Recursive)]
+    #[case::to_non_recursive(RecursiveMode::Recursive, RecursiveMode::NonRecursive)]
+    #[cfg(not(target_family = "wasm"))]
+    fn watching_a_root_again_replaces_its_mode(
+        #[case] before: RecursiveMode,
+        #[case] after: RecursiveMode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut debouncer = tracking_debouncer(FileIdMap::new())?;
+        let tmpdir = tempdir()?;
+        let renamed = tmpdir.path().join("old.txt");
+        let child = tmpdir.path().join("child");
+        let grandchild = child.join("file.txt");
+        fs::write(&renamed, b"content")?;
+        fs::create_dir(&child)?;
+        fs::write(&grandchild, b"content")?;
+
+        debouncer.watch(tmpdir.path(), before)?;
+        // Its event arrives after the mode change.
+        fs::rename(&renamed, tmpdir.path().join("new.txt"))?;
+        debouncer.watch(tmpdir.path(), after)?;
+
+        let (modes, [renamed_cached, child_cached, grandchild_cached]) = {
+            let data = debouncer.data.inner.lock().unwrap();
+            let modes: Vec<_> = data.roots.iter().map(|root| root.recursive_mode).collect();
+            let cached = [&renamed, &child, &grandchild]
+                .map(|path| data.cache.cached_file_id(path).is_some());
+            (modes, cached)
+        };
+        assert_eq!(modes, vec![after]);
+        assert!(renamed_cached, "matching the rename needs the old ID");
+        assert!(child_cached);
+        if after == RecursiveMode::Recursive {
+            assert!(grandchild_cached);
+        }
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unwatched(false)]
+    #[case::made_non_recursive(true)]
+    #[cfg(not(target_family = "wasm"))]
+    fn nested_root_keeps_the_ids_its_recursive_parent_covers(
+        #[case] watch_again: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut debouncer = tracking_debouncer(FileIdMap::new())?;
+        let tmpdir = tempdir()?;
+        let nested = tmpdir.path().join("nested");
+        let nested_file = nested.join("dir").join("file.txt");
+        fs::create_dir_all(nested.join("dir"))?;
+        fs::write(&nested_file, b"content")?;
+
+        debouncer.watch(tmpdir.path(), RecursiveMode::Recursive)?;
+        debouncer.watch(&nested, RecursiveMode::Recursive)?;
+        if watch_again {
+            debouncer.watch(&nested, RecursiveMode::NonRecursive)?;
+        } else {
+            debouncer.unwatch(&nested)?;
+        }
+
+        let cached = {
+            let data = debouncer.data.inner.lock().unwrap();
+            data.cache.cached_file_id(&nested_file).is_some()
+        };
+        assert!(cached);
 
         Ok(())
     }
