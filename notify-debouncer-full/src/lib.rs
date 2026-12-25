@@ -1144,9 +1144,16 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
     }
 
     pub fn unwatch(&mut self, path: impl AsRef<Path>) -> notify::Result<()> {
-        self.watcher.unwatch(path.as_ref())?;
-        self.remove_root(path);
-        Ok(())
+        let result = self.watcher.unwatch(path.as_ref());
+        // The watcher has removed the path even if it could not resume watching the others.
+        let removed = match &result {
+            Ok(()) => true,
+            Err(err) => matches!(err.kind, ErrorKind::WatcherStopped),
+        };
+        if removed {
+            self.remove_root(path);
+        }
+        result
     }
 
     pub fn watched_paths(&self) -> notify::Result<Vec<WatchedPath>> {
@@ -1596,6 +1603,31 @@ mod tests {
 
         fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
             unreachable!()
+        }
+
+        fn kind() -> WatcherKind {
+            WatcherKind::NullWatcher
+        }
+    }
+
+    /// Removes the path in `unwatch`, but then does not resume watching the others.
+    #[derive(Debug)]
+    struct StoppingWatcher;
+
+    impl Watcher for StoppingWatcher {
+        fn new<F: notify::EventHandler>(
+            _event_handler: F,
+            _config: notify::Config,
+        ) -> notify::Result<Self> {
+            Ok(Self)
+        }
+
+        fn watch(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _path: &Path) -> notify::Result<()> {
+            Err(Error::new(ErrorKind::WatcherStopped))
         }
 
         fn kind() -> WatcherKind {
@@ -3753,6 +3785,41 @@ mod tests {
         assert!(
             nested_file_cached,
             "removing the parent must rebuild cache coverage for the surviving nested root"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn unwatch_that_stops_the_watcher_removes_its_root() -> Result<(), Box<dyn std::error::Error>> {
+        let mut debouncer = new_debouncer_opt::<_, StoppingWatcher, NoCache>(
+            test_config(),
+            |_| {},
+            NoCache::new(),
+        )?;
+        debouncer.watch("kept", RecursiveMode::NonRecursive)?;
+        debouncer.watch("path", RecursiveMode::NonRecursive)?;
+
+        let result = debouncer.unwatch("path");
+        assert!(matches!(&result, Err(error) if matches!(error.kind, ErrorKind::WatcherStopped)));
+
+        // The path can be registered again with another mode.
+        debouncer.watch("path", RecursiveMode::Recursive)?;
+        let roots: Vec<_> = debouncer
+            .data
+            .inner
+            .lock()
+            .unwrap()
+            .roots
+            .iter()
+            .map(|root| (root.path.clone(), root.recursive_mode))
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                (PathBuf::from("kept"), RecursiveMode::NonRecursive),
+                (PathBuf::from("path"), RecursiveMode::Recursive),
+            ]
         );
 
         Ok(())

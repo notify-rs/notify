@@ -2,6 +2,8 @@
 
 ## unreleased
 
+- FIX: [macOS] forget the path when `unwatch` fails with `ErrorKind::WatcherStopped`
+
 ## debouncer-full 0.8.0 (2026-11-21)
 
 This release uses notify 9.0.0 and requires Rust 1.91. For examples of the updated APIs, see the [0.7 to 0.8 migration guide](../docs/UPGRADING_V8_TO_V9.md#7-full-debouncer-changes).
