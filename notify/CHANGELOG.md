@@ -3,6 +3,9 @@
 ## unreleased
 
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
+- FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, for example because the process ran out of open files, instead of freeing the stream's context twice and crashing [#1143]
+
+[#1143]: https://github.com/notify-rs/notify/issues/1143
 
 ## notify 9.0.1 (2026-12-19)
 

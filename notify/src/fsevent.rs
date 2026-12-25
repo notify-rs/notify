@@ -891,11 +891,8 @@ impl FsEventWatcher {
             )
         };
         if stream.is_null() {
-            // SAFETY: Apple documents `release` as called only when the stream is
-            // deallocated. No stream was created, so we still own the context.
-            unsafe {
-                release_context(context.cast());
-            }
+            // FSEvents has already called `release_context` for a stream it gives up on, for example
+            // when the process runs out of open files, so the context must not be released again.
             log::error!("FSEventStreamCreate returned NULL");
             return Err(Error::new(ErrorKind::WatchStartFailed));
         }
@@ -3615,5 +3612,30 @@ mod tests {
             ),
             "the runloop thread did not stop"
         );
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_created_releases_its_context_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let handler = Arc::new(());
+        let held = handler.clone();
+        let mut watcher =
+            FsEventWatcher::new(move |_| drop(held.clone()), Config::default()).unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+
+        // FSEvents refuses a root this long.
+        let refused = PathBuf::from(format!("/{}", "a".repeat(5000)));
+        watcher.watches.get_mut(&root).unwrap().cf_path = path_to_cfstring_ref(&refused).unwrap();
+        for _ in 0..2 {
+            let error = watcher.restart().unwrap_err();
+            assert!(
+                matches!(error.kind, ErrorKind::WatchStartFailed),
+                "{error:?}"
+            );
+        }
+
+        drop(watcher);
+        assert_eq!(Arc::strong_count(&handler), 1);
     }
 }
