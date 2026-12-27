@@ -3,6 +3,8 @@
 ## unreleased
 
 - FIX: [macOS] forget the path when `unwatch` fails with `ErrorKind::WatcherStopped`
+- FIX: update the recursive mode when a path is watched again
+- FIX: keep matching renames after unwatching a path below a recursive watch
 
 ## debouncer-full 0.8.0 (2026-11-21)
 
