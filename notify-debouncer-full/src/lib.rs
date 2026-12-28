@@ -997,6 +997,18 @@ impl<T: FileIdCache> DebounceDataInner<T> {
             .and_then(|queue| queue.events.front())
             .map(|event| event.time);
         for (path, mut queue) in queues {
+            let moved_path = rebase(&path, from, to).unwrap_or_else(|| path.clone());
+            // A queue holds one rename, which only a removal can precede. If the new path still has
+            // other events, for example from before a directory there was renamed, leave the rename.
+            if queue.rename_index().is_some()
+                && self
+                    .queues
+                    .get(&moved_path)
+                    .is_some_and(|queued| !queued.was_removed() || queued.events.len() > 1)
+            {
+                self.queues.insert(path, queue);
+                continue;
+            }
             for event in &mut queue.events {
                 event.time = earliest.map_or(event.time, |earliest| event.time.max(earliest));
                 let source = (event.kind == RENAME).then(|| event.paths[0].clone());
@@ -1016,7 +1028,7 @@ impl<T: FileIdCache> DebounceDataInner<T> {
             }
             // Events that are already queued belong to an entry of a replaced directory.
             self.queues
-                .entry(rebase(&path, from, to).unwrap_or(path))
+                .entry(moved_path)
                 .or_default()
                 .events
                 .append(&mut queue.events);
@@ -2643,6 +2655,25 @@ mod tests {
             flush(&mut state),
             [created("/watch/a/file"), renamed("/watch/a", "/watch/b", 1)]
         );
+    }
+
+    #[test]
+    fn a_rename_below_a_moved_directory_does_not_join_another_rename() {
+        let mut state = file_state();
+        add_rename(&mut state, "/watch/file", "/watch/a/b", 1);
+        state.add_event(created("/watch/new"));
+        add_rename(&mut state, "/watch/a", "/watch/new/b", 2);
+        add_rename(&mut state, "/watch/new", "/watch/a", 3);
+
+        // `flush` checks that no rename stays pending, which would block later events at its source.
+        let renames = flush(&mut state)
+            .into_iter()
+            .filter(|event| event.kind == RENAME)
+            .count();
+        assert_eq!(renames, 2);
+
+        state.add_event(removed("/watch/a"));
+        assert_eq!(flush(&mut state), [removed("/watch/a")]);
     }
 
     #[test]
