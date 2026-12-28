@@ -6,8 +6,10 @@
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
 - FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]
 - FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
+- FIX: [inotify] report the files created in a new directory below a recursive watch before the directory itself is watched [#1137]
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
 
+[#1137]: https://github.com/notify-rs/notify/issues/1137
 [#1143]: https://github.com/notify-rs/notify/issues/1143
 
 ## notify 9.0.1 (2026-12-19)
