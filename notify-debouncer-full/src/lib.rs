@@ -308,6 +308,13 @@ impl Queue {
         })
     }
 
+    /// Whether an unpaired rename took away what was at the path, so that anything there is new.
+    fn was_vacated(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+    }
+
     fn was_removed(&self) -> bool {
         self.events.front().is_some_and(|event| {
             matches!(
@@ -1164,7 +1171,7 @@ impl<T: FileIdCache> DebounceDataInner<T> {
                         | ModifyKind::Metadata(_)
                         | ModifyKind::Other,
                     )
-                    | EventKind::Create(_) => !queue.was_created(),
+                    | EventKind::Create(_) => !queue.was_created() || queue.was_vacated(),
                     _ => true,
                 } {
                     queue.events.push_back(DebouncedEvent::new(event, time));
@@ -2657,6 +2664,19 @@ mod tests {
             flush(&mut state),
             [removed_any("/watch/a"), removed("/watch/c")]
         );
+    }
+
+    #[test]
+    fn a_path_that_is_created_again_after_an_unpaired_rename_is_reported() {
+        let mut state = file_state();
+        let renamed_away = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path("/watch/log".into());
+        state.add_event(created("/watch/log"));
+        state.add_event(renamed_away.clone());
+        state.add_event(created("/watch/log"));
+
+        // The path exists again at the end.
+        assert_eq!(flush(&mut state), [renamed_away, created("/watch/log")]);
     }
 
     #[test]

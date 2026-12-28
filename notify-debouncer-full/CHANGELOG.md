@@ -7,6 +7,7 @@
 - FIX: keep matching renames after unwatching a path below a recursive watch
 - FIX: report the events below a directory under its new path when it is created and renamed, or renamed twice, before delivery
 - FIX: report a new or renamed directory before the files that move into it
+- FIX: report a path that is created again after its file was renamed to an unwatched path
 
 ## debouncer-full 0.8.0 (2026-11-21)
 
