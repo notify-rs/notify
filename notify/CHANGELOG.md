@@ -9,6 +9,7 @@
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
 - FIX: [inotify] report the files created in a new directory below a recursive watch before the directory itself is watched [#1137]
 - FIX: [inotify] report the creation of an entry in a new directory once when both the scan of the directory and a native event find it
+- FIX: [inotify] report changes in a directory that was just renamed under its new path
 
 [#1137]: https://github.com/notify-rs/notify/issues/1137
 [#1143]: https://github.com/notify-rs/notify/issues/1143
