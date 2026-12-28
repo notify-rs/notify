@@ -1725,18 +1725,20 @@ impl EventLoop {
         to: &Path,
         reported: &Path,
     ) -> Option<Vec<WatchDescriptor>> {
-        let covered = |watch: &Watch| watch.metadata.is_recursive && !watch.metadata.is_user_watch;
+        // A path with a watch from the walk of a recursive watch only, and a descriptor of its own.
+        let is_movable = |path: &PathBuf| {
+            let watch = &self.watches[path];
+            watch.metadata.is_recursive
+                && !watch.metadata.is_user_watch
+                && self.paths[&watch.watch_descriptor].len() == 1
+        };
         let parent = self.watches.get(to.parent()?)?;
         if !self.watches.get(from)?.is_dir || !parent.metadata.is_recursive {
             return None;
         }
         let moved: Vec<_> = subtree(&self.watch_paths, from).cloned().collect();
         let replaced: Vec<_> = subtree(&self.watch_paths, to).cloned().collect();
-        let movable = moved.iter().all(|path| {
-            let watch = &self.watches[path];
-            covered(watch) && self.paths[&watch.watch_descriptor].len() == 1
-        });
-        if !movable || !replaced.iter().all(|path| covered(&self.watches[path])) {
+        if !moved.iter().chain(&replaced).all(is_movable) {
             return None;
         }
         // The new path of a link can resolve to another directory. If `to` is gone, it was renamed
@@ -6200,6 +6202,26 @@ mod tests {
         drain_events(&mut event_loop, &rx);
         let descriptor = |path: &str| &event_loop.watches[&root.join(path)].watch_descriptor;
         assert_eq!(descriptor("deep/new/link"), descriptor("deep/target"));
+    }
+
+    #[test]
+    fn a_link_to_a_directory_that_moved_away_is_dropped_when_a_rename_takes_its_path() {
+        let tmpdir = testdir();
+        let root = tmpdir.path().join("watched");
+        let outside = tmpdir.path().join("outside");
+        for directory in ["old", "new/sub"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink("new/sub", root.join("link")).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+        event_loop.handle_inotify();
+
+        std::fs::rename(root.join("new"), &outside).unwrap();
+        std::fs::rename(root.join("old"), root.join("new")).unwrap();
+        drain_events(&mut event_loop, &rx);
+        std::fs::write(outside.join("sub/file"), "").unwrap();
+        assert!(drain_events(&mut event_loop, &rx).is_empty());
     }
 
     #[test]
