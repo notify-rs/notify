@@ -1541,7 +1541,10 @@ fn take_descendants<V>(
 
 /// Returns `path` with its ancestor `from` replaced by `to`, or `None` if it is not below `from`.
 fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
-    path.strip_prefix(from).ok().map(|below| to.join(below))
+    path.strip_prefix(from)
+        .ok()
+        .filter(|below| !below.as_os_str().is_empty())
+        .map(|below| to.join(below))
 }
 
 fn removal(path: PathBuf, user_data: Option<u64>) -> Event {
@@ -2739,6 +2742,23 @@ mod tests {
 
         state.add_event(removed("/watch/a"));
         assert_eq!(flush(&mut state), [removed("/watch/a")]);
+    }
+
+    #[test]
+    fn a_rename_into_the_directory_that_replaces_its_source_keeps_its_source() {
+        let mut state = file_state();
+        add_rename(&mut state, "/watch/a", "/watch/b", 1);
+        MockTime::advance(Duration::from_millis(1));
+        state.add_event(created("/watch/a"));
+        add_rename(&mut state, "/watch/b", "/watch/a/b", 2);
+        add_rename(&mut state, "/watch/a", "/watch/c", 3);
+
+        // The first `a` was there before, unlike the directory that is now `c`.
+        let events = flush(&mut state);
+        assert!(
+            events.contains(&renamed("/watch/a", "/watch/c/b", 2)),
+            "{events:?}"
+        );
     }
 
     #[test]
