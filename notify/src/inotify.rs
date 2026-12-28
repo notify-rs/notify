@@ -359,11 +359,16 @@ fn event_targets(
     targets
 }
 
-/// `Listings` maps each directory that the walks of a batch read to its entries. A directory is
-/// identified by its device, its inode and its change time. A directory that is deleted during a
-/// batch can pass its inode number to a new directory, and the two directories have different
-/// change times.
-type Listings = HashMap<(u64, u64, i64, i64), Listing>;
+/// The entries of the directories that the walks of a batch read.
+struct Listings {
+    /// Whether any walk of the batch reports files. Every walk then keeps their names, because a
+    /// walk that does not report them can be the first to read a directory.
+    keep_files: bool,
+    /// A directory is identified by its device, its inode and its change time. A directory that
+    /// is deleted during a batch can pass its inode number to a new directory, and the two
+    /// directories have different change times.
+    by_directory: HashMap<(u64, u64, i64, i64), Listing>,
+}
 
 /// The names of the entries of a directory.
 #[derive(Default)]
@@ -371,7 +376,7 @@ struct Listing {
     /// The entries that a walk visits: the subdirectories, and with followed links also the
     /// symbolic links.
     visited: Vec<OsString>,
-    /// The other entries, which a walk only reports.
+    /// The other entries, which a walk only reports. Empty unless a walk of the batch does.
     files: Vec<OsString>,
 }
 
@@ -971,8 +976,20 @@ impl EventLoop {
             }
         }
 
-        let mut listings = Listings::new();
-        for (path, report_created) in add_watches {
+        self.add_discovered_dirs(add_watches);
+    }
+
+    /// Walks the directories that one batch of events found below recursive watches. The flag of
+    /// a directory tells whether its walk reports the entries that it finds.
+    fn add_discovered_dirs(&mut self, dirs: Vec<(WatchPath, bool)>) {
+        let reports_files = self
+            .event_kind_mask
+            .matches(&EventKind::Create(CreateKind::File));
+        let mut listings = Listings {
+            keep_files: reports_files && dirs.iter().any(|(_, report_created)| *report_created),
+            by_directory: HashMap::new(),
+        };
+        for (path, report_created) in dirs {
             if let Err(err) = self.add_discovered_dir(path, &mut listings, report_created) {
                 match WalkFailure::of(&err.kind) {
                     WalkFailure::Skip => {}
@@ -1171,10 +1188,7 @@ impl EventLoop {
             &barriers,
             walked_ancestors(&path.absolute, &self.watches),
             Some(listings),
-            report_created
-                && self
-                    .event_kind_mask
-                    .matches(&EventKind::Create(CreateKind::File)),
+            report_created,
         );
         self.add_watches_for_paths(path, entries, true, true, false, report_created)
     }
@@ -1738,7 +1752,8 @@ fn list_entries(
 /// must not descend into. Dropping the walk's errors would leave whole subtrees unwatched with
 /// nothing to notice, the same silence a failed watch used to cause. `above` contains the
 /// directories above `from` that a walk of the recursive watch passed through to reach `from`.
-/// With `report_files`, the walk also yields everything else that it finds below `from`.
+/// With `report_files`, the walk also yields everything else that it finds below `from`, provided
+/// that `listings` keeps files.
 fn walk_dirs(
     from: PathBuf,
     root: WatchPath,
@@ -1846,7 +1861,9 @@ fn walk_dirs(
                     // directory. A walk reaches a directory once for each link to it, and a
                     // batch walks a new directory once for each user watch that reports it, so
                     // `listings` keeps the entries of the first read.
-                    let cached = listings.as_deref().and_then(|listings| listings.get(&key));
+                    let cached = listings
+                        .as_deref()
+                        .and_then(|listings| listings.by_directory.get(&key));
                     let mut read = None;
                     let listing = match cached {
                         Some(listing) => listing,
@@ -1856,7 +1873,9 @@ fn walk_dirs(
                                 &path,
                                 &root,
                                 follow_links,
-                                report_files,
+                                listings
+                                    .as_deref()
+                                    .is_some_and(|listings| listings.keep_files),
                                 &mut errors,
                             ) {
                                 Ok(listing) => listing,
@@ -1888,7 +1907,7 @@ fn walk_dirs(
                     }
                     pending[start..].reverse();
                     if let (Some(listings), Some(listing)) = (listings.as_deref_mut(), read) {
-                        listings.insert(key, listing);
+                        listings.by_directory.insert(key, listing);
                     }
                 }
                 Step::Leave => {
@@ -5618,6 +5637,27 @@ mod tests {
                 (CreateKind::File, "a/link"),
             ]
             .map(|(kind, path)| (kind, path.to_owned()))
+        );
+    }
+
+    #[test]
+    fn files_are_reported_when_another_walk_lists_their_directory_first() {
+        let tmpdir = testdir();
+        let root = tmpdir.path();
+        let new = root.join("new");
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, root, recursive_watch());
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("file"), "").unwrap();
+
+        // A directory below several watched paths can be walked once for each of them, but only
+        // one of the walks reports what it finds, and it need not be the first.
+        let new = WatchPath::new(&new, None).unwrap();
+        event_loop.add_discovered_dirs(vec![(new.clone(), false), (new, true)]);
+        let events = rx.try_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            creations(events, root),
+            [(CreateKind::File, "new/file".to_owned())]
         );
     }
 
