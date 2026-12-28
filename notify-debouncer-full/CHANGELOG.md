@@ -4,6 +4,7 @@
 
 - FIX: [macOS] forget the path when `unwatch` fails with `ErrorKind::WatcherStopped`
 - FIX: update the recursive mode when a path is watched again
+- FIX: report the events below a directory under its new path when it is created and renamed, or renamed twice, before delivery
 - FIX: keep matching renames after unwatching a path below a recursive watch
 
 ## debouncer-full 0.8.0 (2026-11-21)
