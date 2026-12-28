@@ -767,6 +767,12 @@ impl Event {
         self.attrs.source()
     }
 
+    /// Returns [`EventAttributes::process_id`].
+    #[must_use]
+    pub fn process_id(&self) -> Option<u32> {
+        self.attrs.process_id()
+    }
+
     /// Creates a new `Event` given a kind.
     #[must_use]
     pub fn new(kind: EventKind) -> Self {
@@ -847,6 +853,7 @@ impl fmt::Debug for Event {
             .field("attr:info", &self.info())
             .field("attr:source", &self.source())
             .field("attr:user_data", &self.user_data())
+            .field("attr:process_id", &self.process_id())
             .finish()
     }
 }
@@ -870,6 +877,7 @@ impl PartialEq for Event {
             && self.info().eq(&other.info())
             && self.source().eq(&other.source())
             && self.user_data().eq(&other.user_data())
+            && self.process_id().eq(&other.process_id())
     }
 }
 
@@ -882,6 +890,7 @@ impl Hash for Event {
         self.info().hash(state);
         self.source().hash(state);
         self.user_data().hash(state);
+        self.process_id().hash(state);
     }
 }
 
@@ -1107,6 +1116,28 @@ mod user_data_tests {
                 event
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod process_id_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn process_id_distinguishes_otherwise_identical_events() {
+        let event = Event::new(EventKind::Create(CreateKind::File)).add_path("file".into());
+        let one = event.clone().set_process_id(1);
+        let two = event.clone().set_process_id(2);
+        assert_eq!(one.process_id(), Some(1));
+        assert_eq!(one, one.clone());
+        assert_ne!(one, two);
+        assert_ne!(one, event);
+        assert_eq!(HashSet::from([event, one.clone(), one, two]).len(), 3);
+        assert!(
+            format!("{:?}", Event::default().set_process_id(42))
+                .contains("attr:process_id: Some(42)")
+        );
     }
 }
 
