@@ -922,7 +922,7 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         // A path between a creation or an earlier rename and this rename is never delivered, so the
         // queued events below it must not name it either.
         let moved = (source_queue.was_created() || earlier.is_some())
-            .then(|| take_descendants(&mut self.queues, &path))
+            .then(|| take_descendants(&mut self.queues, &path).collect::<Vec<_>>())
             .filter(|moved| !moved.is_empty())
             .map(|moved| (moved, path.clone(), event.paths[0].clone()));
 
@@ -1427,40 +1427,34 @@ fn root_at<'a>(roots: &'a VecDeque<WatchRoot>, path: &Path) -> Option<&'a WatchR
     Some(&roots[index])
 }
 
-/// Removes a subtree without scanning unrelated keys, passing each value to `removed`.
+/// Removes `path` and its descendants, passing each value to `removed`.
 fn remove_subtree<V>(map: &mut BTreeMap<PathBuf, V>, path: &Path, mut removed: impl FnMut(V)) {
-    // Path orders by component, so a path and its descendants form a contiguous range.
-    let count = map
-        .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
-        .take_while(|(key, _)| key.starts_with(path))
-        .count();
-    if count == 0 {
-        return;
+    if let Some(value) = map.remove(path) {
+        removed(value);
     }
-
-    // A false predicate would keep scanning unrelated keys. Stop after the counted subtree
-    // instead, removing entries in place without cloning their keys or looking them up again.
-    map.extract_if(path.to_path_buf().., |_, _| true)
-        .take(count)
-        .for_each(|(_, value)| removed(value));
+    take_descendants(map, path).for_each(|(_, value)| removed(value));
 }
 
-/// Removes and returns the entries below `path`, but not the entry of `path` itself.
-fn take_descendants<V>(map: &mut BTreeMap<PathBuf, V>, path: &Path) -> Vec<(PathBuf, V)> {
+/// Removes the descendants of `path`, but not `path` itself, without scanning unrelated keys.
+/// The returned iterator must be consumed: entries that it has not yielded stay in the map.
+fn take_descendants<V>(
+    map: &mut BTreeMap<PathBuf, V>,
+    path: &Path,
+) -> impl Iterator<Item = (PathBuf, V)> {
     // Path orders by component, so the descendants of a path directly follow it.
     let count = map
         .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
         .take_while(|(key, _)| key.starts_with(path))
         .count();
-    if count == 0 {
-        return Vec::new();
-    }
-    map.extract_if(
-        (Bound::Excluded(path.to_path_buf()), Bound::Unbounded),
-        |_, _| true,
-    )
-    .take(count)
-    .collect()
+    // A false predicate would keep scanning unrelated keys. Stop after the counted descendants
+    // instead, removing entries in place without cloning their keys or looking them up again.
+    (count > 0)
+        .then(|| {
+            let below = (Bound::Excluded(path.to_path_buf()), Bound::Unbounded);
+            map.extract_if(below, |_, _| true).take(count)
+        })
+        .into_iter()
+        .flatten()
 }
 
 fn removal(path: PathBuf, user_data: Option<u64>) -> Event {
