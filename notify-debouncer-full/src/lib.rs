@@ -987,7 +987,7 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         }
     }
 
-    /// Queues the events of the paths below `from` again, for the same paths below `to`.
+    /// Queues events taken from below `from` again, with their paths moved below `to`.
     fn move_queues(&mut self, queues: Vec<(PathBuf, Queue)>, from: &Path, to: &Path) {
         // A removal of what `to` was before can be later than these events. They must follow it,
         // because the creation or the rename of `to` does.
@@ -999,19 +999,24 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         for (path, mut queue) in queues {
             for event in &mut queue.events {
                 event.time = earliest.map_or(event.time, |earliest| event.time.max(earliest));
-                // A rename is queued at its destination, and may come from another directory.
-                if let Some(path) = event.event.paths.last_mut()
-                    && let Ok(below) = path.strip_prefix(from)
+                let source = (event.kind == RENAME).then(|| event.paths[0].clone());
+                for path in &mut event.event.paths {
+                    // A rename can come from another directory, whose path is still valid.
+                    if let Some(moved) = rebase(path, from, to) {
+                        *path = moved;
+                    }
+                }
+                // Events that reuse the source of a rename find the rename through its path.
+                if let Some(source) = source
+                    && let Some(vacated) = self.vacated.remove(source.as_path())
                 {
-                    *path = to.join(below);
+                    self.vacated
+                        .insert(event.paths[0].as_path().into(), vacated);
                 }
             }
-            let Ok(below) = path.strip_prefix(from) else {
-                continue;
-            };
             // Events that are already queued belong to an entry of a replaced directory.
             self.queues
-                .entry(to.join(below))
+                .entry(rebase(&path, from, to).unwrap_or(path))
                 .or_default()
                 .events
                 .append(&mut queue.events);
@@ -1455,6 +1460,11 @@ fn take_descendants<V>(
         })
         .into_iter()
         .flatten()
+}
+
+/// Returns `path` with its ancestor `from` replaced by `to`, or `None` if it is not below `from`.
+fn rebase(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    path.strip_prefix(from).ok().map(|below| to.join(below))
 }
 
 fn removal(path: PathBuf, user_data: Option<u64>) -> Event {
@@ -2648,6 +2658,26 @@ mod tests {
             [
                 created("/watch/final"),
                 renamed("/watch/file", "/watch/final/file", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rename_below_a_directory_that_is_renamed_twice_has_both_paths_below_the_new_path() {
+        let mut state = file_state();
+        add_rename(&mut state, "/watch/a", "/watch/b", 1);
+        MockTime::advance(Duration::from_millis(1));
+        add_rename(&mut state, "/watch/b/old", "/watch/b/new", 2);
+        state.add_event(created("/watch/b/old"));
+        add_rename(&mut state, "/watch/b", "/watch/c", 3);
+
+        // `b` is never reported. The recreated source still follows the rename that vacated it.
+        assert_eq!(
+            flush(&mut state),
+            [
+                renamed("/watch/a", "/watch/c", 3),
+                renamed("/watch/c/old", "/watch/c/new", 2),
+                created("/watch/c/old"),
             ]
         );
     }
