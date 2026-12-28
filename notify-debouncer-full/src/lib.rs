@@ -900,7 +900,7 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 
         // remove existing rename event
         let earlier = source_queue.take_rename();
-        let original_time = earlier.as_ref().map_or(time, |rename| rename.time);
+        let mut original_time = earlier.as_ref().map_or(time, |rename| rename.time);
 
         // split off remove or move out event and add it back to the events map
         if source_queue.was_removed() {
@@ -924,6 +924,24 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         // update paths
         for e in &mut source_queue.events {
             e.paths = vec![event.paths[0].clone()];
+        }
+
+        // Merged events keep their times, which can be earlier than the arrival of the directory
+        // that the path is now in. Deliver them after it.
+        if arrived.is_some()
+            && let Some(arrival) = self.last_arrival_above(&event.paths[0])
+        {
+            // The events below a source that is in use again must stay behind the rename.
+            let source_reused = !source_queue.was_created()
+                && earlier
+                    .as_ref()
+                    .is_some_and(|rename| self.has_events_below(&rename.paths[0], rename.time));
+            if !source_reused {
+                for e in &mut source_queue.events {
+                    e.time = e.time.max(arrival);
+                }
+                original_time = original_time.max(arrival);
+            }
         }
 
         // A path between a creation or an earlier rename and this rename is never delivered, so the
@@ -1006,6 +1024,32 @@ impl<T: FileIdCache> DebounceDataInner<T> {
             });
         self.queues.extend(earlier);
         current
+    }
+
+    /// Returns when the last of the directories above `path` was created or renamed, if that is
+    /// not delivered yet.
+    fn last_arrival_above(&self, path: &Path) -> Option<Instant> {
+        path.ancestors()
+            .skip(1)
+            .filter_map(|directory| self.queues.get(directory))
+            .flat_map(|queue| &queue.events)
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+                )
+            })
+            .map(|event| event.time)
+            .max()
+    }
+
+    /// Whether any event below `path` is later than `time`.
+    fn has_events_below(&self, path: &Path, time: Instant) -> bool {
+        self.queues
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(path))
+            .any(|(_, queue)| queue.events.iter().any(|event| event.time > time))
     }
 
     /// Queues events taken from below `from` again, with their paths moved below `to`.
@@ -2751,6 +2795,84 @@ mod tests {
                 renamed("/watch/c/old", "/watch/c/new", 2),
                 created("/watch/c/old"),
             ]
+        );
+    }
+
+    #[rstest]
+    #[case::new_file(false, false)]
+    #[case::new_file_in_a_recreated_directory(false, true)]
+    #[case::renamed_file(true, false)]
+    #[case::renamed_file_in_a_recreated_directory(true, true)]
+    fn a_file_that_moves_into_a_new_directory_follows_its_creation(
+        #[case] existed: bool,
+        #[case] recreated: bool,
+    ) {
+        let mut state = file_state();
+        let mut expected = Vec::new();
+        if existed {
+            add_rename(&mut state, "/watch/old", "/watch/file", 1);
+        } else {
+            state.add_event(created("/watch/file"));
+        }
+        MockTime::advance(Duration::from_millis(1));
+        if recreated {
+            state.add_event(removed("/watch/dir"));
+            expected.push(removed("/watch/dir"));
+            MockTime::advance(Duration::from_millis(1));
+        }
+        state.add_event(created("/watch/dir"));
+        expected.push(created("/watch/dir"));
+        MockTime::advance(Duration::from_millis(1));
+        add_rename(&mut state, "/watch/file", "/watch/dir/file", 2);
+        expected.push(if existed {
+            renamed("/watch/old", "/watch/dir/file", 2)
+        } else {
+            created("/watch/dir/file")
+        });
+
+        assert_eq!(flush(&mut state), expected);
+    }
+
+    #[test]
+    fn a_recreated_source_waits_for_a_rename_into_a_new_directory() {
+        let mut state = file_state();
+        add_rename(&mut state, "/watch/old", "/watch/file", 1);
+        MockTime::advance(Duration::from_millis(1));
+        state.add_event(created("/watch/old"));
+        MockTime::advance(TIMEOUT / 2);
+        state.add_event(created("/watch/dir"));
+        add_rename(&mut state, "/watch/file", "/watch/dir/file", 2);
+
+        // The creation of `old` expires first, but must not be delivered before the rename.
+        MockTime::advance(TIMEOUT / 2);
+        assert_eq!(state.debounced_events(), []);
+        assert_eq!(
+            flush(&mut state),
+            [
+                created("/watch/dir"),
+                renamed("/watch/old", "/watch/dir/file", 2),
+                created("/watch/old"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_renamed_directory_is_not_mixed_with_the_one_that_replaces_it() {
+        let mut state = file_state();
+        add_rename(&mut state, "/watch/a", "/watch/b", 1);
+        for path in ["/watch/a", "/watch/a/file", "/watch/new"] {
+            MockTime::advance(Duration::from_millis(1));
+            state.add_event(created(path));
+        }
+        MockTime::advance(Duration::from_millis(1));
+        add_rename(&mut state, "/watch/b", "/watch/new/b", 2);
+
+        // After `a/file`, the rename would move that file as well.
+        let events = flush(&mut state);
+        let position = |event: Event| events.iter().position(|other| *other == event).unwrap();
+        assert!(
+            position(renamed("/watch/a", "/watch/new/b", 2)) < position(created("/watch/a/file")),
+            "{events:?}"
         );
     }
 
