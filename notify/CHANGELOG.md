@@ -7,6 +7,7 @@
 - FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]
 - FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
+- FIX: [macOS] report a removal before the creation or rename that FSEvents merged it with, when the path exists
 
 [#1143]: https://github.com/notify-rs/notify/issues/1143
 

@@ -55,7 +55,7 @@ use std::thread;
 
 bitflags::bitflags! {
     #[repr(C)]
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct StreamFlags: u32 {
         const NONE = fs::kFSEventStreamEventFlagNone;
         const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
@@ -236,6 +236,38 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
     let mut evs = Vec::new();
     translate_flags_with(flags, precise, |ev| evs.push(ev));
     evs
+}
+
+/// Splits off the removal, if it has to be reported before the other flags.
+///
+/// FSEvents merges changes to the same file at the same path, without saying in which order they
+/// happened. If there was a removal among them, but something is there now, then the removal can't
+/// have been last.
+fn split_earlier_removal(
+    flags: StreamFlags,
+    exists: impl FnOnce() -> bool,
+) -> (Option<StreamFlags>, StreamFlags) {
+    let appeared = StreamFlags::ITEM_CREATED | StreamFlags::ITEM_RENAMED;
+    if !flags.contains(StreamFlags::ITEM_REMOVED)
+        || !flags.intersects(appeared)
+        || flags.contains(StreamFlags::ROOT_CHANGED)
+        || !exists()
+    {
+        return (None, flags);
+    }
+
+    // These describe the item or the event, rather than being changes.
+    let context = StreamFlags::IS_FILE
+        | StreamFlags::IS_DIR
+        | StreamFlags::IS_SYMLINK
+        | StreamFlags::IS_HARDLINK
+        | StreamFlags::IS_LAST_HARDLINK
+        | StreamFlags::ITEM_CLONED
+        | StreamFlags::OWN_EVENT;
+    (
+        Some(flags & (StreamFlags::ITEM_REMOVED | context)),
+        flags - StreamFlags::ITEM_REMOVED,
+    )
 }
 
 // Keep this in sync with `translate_flags_with`; the callback uses it to avoid path clones.
@@ -1361,7 +1393,7 @@ unsafe fn callback_impl(
 
         log::trace!("FSEvent: path = `{}`, flag = {:?}", path.display(), flag);
 
-        translate_flags_with(flag, true, |mut ev| {
+        let mut deliver = |mut ev: Event| {
             // Filter events based on EventKindMask before adding the path.
             if !event_kinds.matches(&ev.kind) {
                 return;
@@ -1390,7 +1422,13 @@ unsafe fn callback_impl(
             .map_err(|_| {
                 log::error!("panic in FSEvents event handler; dropping event");
             });
-        });
+        };
+
+        let (removal, rest) = split_earlier_removal(flag, || path.symlink_metadata().is_ok());
+        if let Some(removal) = removal {
+            translate_flags_with(removal, true, &mut deliver);
+        }
+        translate_flags_with(rest, true, &mut deliver);
     }
 }
 
@@ -2834,6 +2872,73 @@ mod tests {
         );
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].info(), Some("root changed"));
+    }
+
+    #[test]
+    fn earlier_removal_is_reported_first() {
+        let flags = StreamFlags::ITEM_CREATED
+            | StreamFlags::ITEM_MODIFIED
+            | StreamFlags::ITEM_REMOVED
+            | StreamFlags::IS_FILE;
+
+        let (removal, rest) = split_earlier_removal(flags, || true);
+        assert_eq!(
+            removal,
+            Some(StreamFlags::ITEM_REMOVED | StreamFlags::IS_FILE)
+        );
+        assert_eq!(rest, flags - StreamFlags::ITEM_REMOVED);
+        assert_eq!(
+            translate_flags(removal.unwrap(), true).len() + translate_flags(rest, true).len(),
+            translated_event_count(&flags, true),
+            "splitting doesn't change how many events there are"
+        );
+
+        assert_eq!(split_earlier_removal(flags, || false), (None, flags));
+    }
+
+    #[test]
+    fn removals_that_need_no_check_are_left_alone() {
+        for flags in [
+            StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE,
+            StreamFlags::ITEM_REMOVED | StreamFlags::IS_FILE,
+            StreamFlags::ITEM_REMOVED | StreamFlags::ITEM_RENAMED | StreamFlags::ROOT_CHANGED,
+        ] {
+            assert_eq!(
+                split_earlier_removal(flags, || panic!("shouldn't look at the disk")),
+                (None, flags)
+            );
+        }
+    }
+
+    #[test]
+    fn unlinking_and_linking_the_same_file_again_ends_with_its_creation() {
+        let tmpdir = testdir();
+        let outside = testdir();
+        let original = outside.path().join("original");
+        let path = tmpdir.path().join("entry");
+        std::fs::write(&original, b"123").expect("write");
+        std::fs::hard_link(&original, &path).expect("link");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut watcher = FsEventWatcher::new(sender, Default::default()).expect("watcher");
+        watcher
+            .watch(tmpdir.path(), RecursiveMode::Recursive)
+            .expect("watch");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::hard_link(&original, &path).expect("link again");
+
+        let mut last = None;
+        while let Ok(event) = receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+            let event: Event = event.expect("event");
+            if event.kind.is_create() || event.kind.is_remove() {
+                last = Some(event.kind);
+            }
+        }
+        assert!(
+            last.is_some_and(|kind| kind.is_create()),
+            "the last event says {last:?}, but the file exists"
+        );
     }
 
     #[test]
