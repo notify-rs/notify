@@ -1737,8 +1737,9 @@ impl EventLoop {
         if self.follow_links
             && symlink_metadata(to).is_ok()
             && moved.iter().any(|path| {
-                let path = to.join(path.strip_prefix(from).expect("a path below the source"));
-                symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+                rebase(path.clone(), from, to)
+                    .and_then(|path| symlink_metadata(path).ok())
+                    .is_some_and(|metadata| metadata.is_symlink())
             })
         {
             return None;
@@ -6156,6 +6157,24 @@ mod tests {
         let descriptor = |path: &str| &event_loop.watches[&root.join(path)].watch_descriptor;
         assert_eq!(descriptor("deep/new/link"), descriptor("deep/target"));
         assert_ne!(descriptor("deep/new/link"), descriptor("target"));
+    }
+
+    #[test]
+    fn a_relative_link_that_is_renamed_does_not_keep_its_old_target() {
+        let tmpdir = testdir();
+        let root = tmpdir.path().join("watched");
+        let target = tmpdir.path().join("target");
+        std::fs::create_dir_all(root.join("deep")).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink("../target", root.join("link")).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, &root, recursive_watch());
+        assert!(event_loop.watches.contains_key(&root.join("link")));
+
+        std::fs::rename(root.join("link"), root.join("deep/link")).unwrap();
+        drain_events(&mut event_loop, &rx);
+        std::fs::write(target.join("file"), "").unwrap();
+        assert!(drain_events(&mut event_loop, &rx).is_empty());
     }
 
     #[test]
