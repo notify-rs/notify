@@ -812,6 +812,9 @@ impl EventLoop {
                                         evs.push(event);
                                     }
                                 } else if event.mask.contains(EventMask::MOVED_TO) && *requested {
+                                    let changes_parent = movable
+                                        .as_ref()
+                                        .is_some_and(|(_, from, _)| from.parent() != path.parent());
                                     let followed = if let Some((cookie, source, source_watch)) =
                                         movable.take()
                                         && let Some(event_path) = event_path
@@ -898,8 +901,12 @@ impl EventLoop {
                                             self.unwalked_dirs.insert(path.clone());
                                         }
                                         // The last walk may have missed what is in the directory,
-                                        // if this rename came first.
-                                        if !followed || self.has_older_events {
+                                        // if this rename came first. A relative link that led
+                                        // nowhere can lead to a directory from another parent.
+                                        if !followed
+                                            || self.has_older_events
+                                            || (self.follow_links && changes_parent)
+                                        {
                                             add_watch_by_event(
                                                 path,
                                                 &event,
@@ -6175,6 +6182,24 @@ mod tests {
         drain_events(&mut event_loop, &rx);
         std::fs::write(target.join("file"), "").unwrap();
         assert!(drain_events(&mut event_loop, &rx).is_empty());
+    }
+
+    #[test]
+    fn a_dangling_link_is_followed_when_a_rename_gives_it_a_target() {
+        let tmpdir = testdir();
+        let root = tmpdir.path();
+        for directory in ["old", "deep/target"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::os::unix::fs::symlink("../target", root.join("old/link")).unwrap();
+        let (mut event_loop, rx) = test_event_loop_with_events();
+        watch(&mut event_loop, root, recursive_watch());
+        assert!(!event_loop.watches.contains_key(&root.join("old/link")));
+
+        std::fs::rename(root.join("old"), root.join("deep/new")).unwrap();
+        drain_events(&mut event_loop, &rx);
+        let descriptor = |path: &str| &event_loop.watches[&root.join(path)].watch_descriptor;
+        assert_eq!(descriptor("deep/new/link"), descriptor("deep/target"));
     }
 
     #[test]
