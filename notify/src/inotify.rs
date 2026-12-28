@@ -29,6 +29,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 const INOTIFY: mio::Token = mio::Token(0);
 const MESSAGE: mio::Token = mio::Token(1);
@@ -122,6 +123,9 @@ struct EventLoop {
     rename_events: Vec<(Option<PathBuf>, Event)>,
     /// Native events drained during registration, delivered after the watch reply.
     pending_events: Vec<inotify_sys::EventOwned>,
+    /// The entries that the last walks reported as created, while `pending_events` can contain
+    /// native events for the same creations.
+    found_paths: HashSet<PathBuf>,
     follow_links: bool,
     event_kind_mask: EventKindMask,
 }
@@ -454,6 +458,7 @@ impl EventLoop {
             paths: HashMap::new(),
             rename_events: Vec::new(),
             pending_events: Vec::new(),
+            found_paths: HashSet::new(),
             follow_links: config.follow_symlinks(),
             event_kind_mask: config.event_kinds(),
         };
@@ -471,13 +476,15 @@ impl EventLoop {
     fn event_loop_thread(mut self) {
         let mut events = mio::Events::with_capacity(16);
         loop {
-            // A registration may have emptied the kernel queue. Process its buffered events
-            // before polling, even if there is no longer a readable notification.
-            while !self.pending_events.is_empty() {
+            // A registration or a walk may have emptied the kernel queue. Process its buffered
+            // events before polling, even if there is no longer a readable notification.
+            if !self.pending_events.is_empty() {
                 self.handle_inotify();
             }
-            // Wait for something to happen.
-            match self.poll.poll(&mut events, None) {
+            // Wait for something to happen. If the walks of new directories buffered more events,
+            // only check for messages, so that a steady stream of directories cannot delay them.
+            let timeout = (!self.pending_events.is_empty()).then_some(Duration::ZERO);
+            match self.poll.poll(&mut events, timeout) {
                 Err(ref e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {
                     // System call was interrupted, we will retry
                     // TODO: Not covered by tests (to reproduce likely need to setup signal handlers)
@@ -614,6 +621,7 @@ impl EventLoop {
         let mut remove_watches = BTreeMap::new();
         let mut moved_paths = HashSet::new();
         let mut pending_events = std::mem::take(&mut self.pending_events);
+        let mut found_paths = std::mem::take(&mut self.found_paths);
 
         if let Some(ref mut inotify) = self.inotify {
             let mut buffer = [0; 1024];
@@ -622,6 +630,7 @@ impl EventLoop {
                 match read_available_events(inotify, &mut buffer) {
                     Ok(events) => {
                         let buffered_events = std::mem::take(&mut pending_events);
+                        let num_buffered = buffered_events.len();
                         let buffered_events =
                             buffered_events.iter().map(|event| inotify_sys::Event {
                                 wd: event.wd.clone(),
@@ -634,7 +643,13 @@ impl EventLoop {
                             log::trace!("inotify event: {event:?}");
 
                             num_events += 1;
+                            if num_events > num_buffered {
+                                // This event was queued after the walks ended.
+                                found_paths.clear();
+                            }
                             if event.mask.contains(EventMask::Q_OVERFLOW) {
+                                // A lost removal would make a new entry look like the found one.
+                                found_paths.clear();
                                 let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
                                 self.event_handler.handle_event(ev);
                             }
@@ -696,6 +711,16 @@ impl EventLoop {
                                     requested,
                                     user_data,
                                 } = target;
+                                // The first change to an entry that a walk found is its creation,
+                                // if the directory was already watched then. The walk has reported
+                                // it, and has also walked the entry if it is a directory. After any
+                                // other change, a creation is a new one.
+                                let already_found = event.mask.intersects(
+                                    EventMask::CREATE
+                                        | EventMask::DELETE
+                                        | EventMask::MOVED_FROM
+                                        | EventMask::MOVED_TO,
+                                ) && found_paths.remove(path);
                                 if event.mask.contains(EventMask::MOVED_FROM) && *requested {
                                     queue_watch_removal(
                                         path,
@@ -782,6 +807,7 @@ impl EventLoop {
                                     // - change prefix for further events
                                 }
                                 if event.mask.contains(EventMask::CREATE)
+                                    && !already_found
                                     && let Some(event_path) = event_path
                                 {
                                     evs.push(
@@ -1001,6 +1027,14 @@ impl EventLoop {
                 }
             }
         }
+
+        // Every native event that repeats a report is already queued. Separate those events from
+        // later ones, so that the reported paths can be forgotten after them.
+        if !self.found_paths.is_empty()
+            && (self.buffer_inotify_events().is_err() || self.pending_events.is_empty())
+        {
+            self.found_paths.clear();
+        }
     }
 
     /// Keep recursive registration from overflowing the kernel queue with its own access
@@ -1210,8 +1244,7 @@ impl EventLoop {
 
         // For a CREATE-triggered walk, the first entry is the root whose event was already delivered.
         // Everything else in it was created before its parent's watch, and so has no native event, or
-        // after, and so can also have a queued native CREATE. Synthesized events may therefore
-        // duplicate native ones, but nothing that still exists goes unreported.
+        // after, and so can also have a queued native CREATE. `found_paths` identifies the latter.
         for (index, path) in paths.into_iter().enumerate() {
             if index > 0 && index % 1024 == 0 {
                 self.buffer_inotify_events()?;
@@ -1222,7 +1255,7 @@ impl EventLoop {
                     // The entry of a directory that also has a watch of its own is reported here
                     // too, because the directory reports its creation.
                     let path = roots.entry(path.absolute, None);
-                    self.report_found(CreateKind::File, path.requested, path.user_data);
+                    self.report_found(CreateKind::File, path);
                     continue;
                 }
                 Ok(Walked::Directory(path)) => {
@@ -1232,7 +1265,7 @@ impl EventLoop {
                         .map(|watch| &watch.metadata);
                     let report_entry = report_created && index > 0 && existing.is_none();
                     let path = roots.entry(path.absolute, existing);
-                    created_path = report_entry.then(|| (path.requested.clone(), path.user_data));
+                    created_path = report_entry.then(|| path.clone());
                     Ok(path)
                 }
                 Err((absolute, err)) => {
@@ -1251,8 +1284,8 @@ impl EventLoop {
             }) {
                 Ok(()) => {
                     last_failed = None;
-                    if let Some((path, user_data)) = created_path {
-                        self.report_found(CreateKind::Folder, path, user_data);
+                    if let Some(path) = created_path {
+                        self.report_found(CreateKind::Folder, path);
                     }
                 }
                 // The requested path itself failing is the caller's problem.
@@ -1277,12 +1310,16 @@ impl EventLoop {
     }
 
     /// Reports the creation of an entry that a walk found in a new directory.
-    fn report_found(&mut self, kind: CreateKind, path: PathBuf, user_data: Option<u64>) {
-        let mut event = Event::new(EventKind::Create(kind)).add_path(path);
-        if let Some(user_data) = user_data {
+    fn report_found(&mut self, kind: CreateKind, path: WatchPath) {
+        let mut event = Event::new(EventKind::Create(kind)).add_path(path.requested);
+        if let Some(user_data) = path.user_data {
             event = event.set_user_data(user_data);
         }
         if self.event_kind_mask.matches(&event.kind) {
+            // Without removals, a new entry at the same path cannot be told from this one.
+            if self.event_kind_mask.intersects(EventKindMask::REMOVE) {
+                self.found_paths.insert(path.absolute);
+            }
             self.event_handler.handle_event(Ok(event));
         }
     }
@@ -5508,7 +5545,7 @@ mod tests {
             .filter(|event| event.kind.is_create())
             .collect();
         // The walk watched `3` before the handler wrote into it and listed it afterwards, so it
-        // finds the file, which then also has a native event.
+        // finds the file, which also has a native event.
         let file_created =
             Event::new(EventKind::Create(CreateKind::File)).add_path(reported.join("1/2/3/file"));
         let mut expected = ["1", "1/2", "1/2/3"]
@@ -5516,7 +5553,7 @@ mod tests {
                 Event::new(EventKind::Create(CreateKind::Folder)).add_path(reported.join(path))
             })
             .to_vec();
-        expected.push(file_created.clone());
+        expected.push(file_created);
         assert_eq!(created, expected);
 
         event_loop.handle_inotify();
@@ -5525,7 +5562,8 @@ mod tests {
             .map(Result::unwrap)
             .filter(|event| event.kind.is_create())
             .collect();
-        assert_eq!(created, [file_created]);
+        // The native event repeats the walk's report.
+        assert!(created.is_empty(), "{created:?}");
     }
 
     #[test]
@@ -5716,6 +5754,108 @@ mod tests {
 
         std::fs::rename(&staging, root.join("moved")).unwrap();
         assert_eq!(creations(drain_events(&mut event_loop, &rx), &root), []);
+    }
+
+    /// Watches `root` and calls `on_create` with each created path, before the walk continues.
+    fn event_loop_with_create_hook(
+        root: &Path,
+        mut on_create: impl FnMut(&Path) + Send + 'static,
+    ) -> (EventLoop, mpsc::Receiver<crate::Result<Event>>) {
+        let (tx, rx) = mpsc::channel();
+        let mut event_loop = EventLoop::new(
+            super::inotify_sys::Inotify::init().unwrap(),
+            Box::new(move |event: Result<Event>| {
+                if let Ok(event) = &event
+                    && event.kind.is_create()
+                {
+                    on_create(&event.paths[0]);
+                }
+                tx.send(event).unwrap();
+            }),
+            &Config::default(),
+        )
+        .unwrap();
+        watch(&mut event_loop, root, recursive_watch());
+        (event_loop, rx)
+    }
+
+    #[test]
+    fn entries_that_a_walk_finds_are_not_reported_again() {
+        let tmpdir = testdir();
+        let root = tmpdir.path();
+        let new = root.join("new");
+        let hook_new = new.join("sub");
+        // `sub` is watched when its creation is reported, and listed afterwards.
+        let (mut event_loop, rx) = event_loop_with_create_hook(root, move |path| {
+            if path == hook_new {
+                std::fs::write(path.join("file"), "").unwrap();
+                std::fs::create_dir(path.join("dir")).unwrap();
+                std::fs::write(path.join("dir/file"), "").unwrap();
+            }
+        });
+        std::fs::create_dir_all(new.join("sub")).unwrap();
+
+        assert_eq!(
+            creations(drain_events(&mut event_loop, &rx), root),
+            [
+                (CreateKind::Folder, "new"),
+                (CreateKind::Folder, "new/sub"),
+                (CreateKind::Folder, "new/sub/dir"),
+                (CreateKind::File, "new/sub/dir/file"),
+                (CreateKind::File, "new/sub/file"),
+            ]
+            .map(|(kind, path)| (kind, path.to_owned()))
+        );
+
+        // Later creations at the same paths are new.
+        std::fs::remove_file(new.join("sub/file")).unwrap();
+        std::fs::write(new.join("sub/file"), "").unwrap();
+        assert_eq!(
+            creations(drain_events(&mut event_loop, &rx), root),
+            [(CreateKind::File, "new/sub/file".to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_replaced_after_a_walk_finds_it_is_reported_again() {
+        // The first creation has a native event only if the directory was already watched.
+        for watched_first in [false, true] {
+            let tmpdir = testdir();
+            let root = tmpdir.path();
+            let sub = root.join("new/sub");
+            let file = sub.join("file");
+            let (hook_sub, hook_file) = (sub.clone(), file.clone());
+            let mut replaced = false;
+            let (mut event_loop, rx) = event_loop_with_create_hook(root, move |path| {
+                if path == hook_sub && watched_first {
+                    std::fs::write(&hook_file, "").unwrap();
+                } else if path == hook_file && !replaced {
+                    replaced = true;
+                    std::fs::remove_file(path).unwrap();
+                    std::fs::write(path, "").unwrap();
+                }
+            });
+            std::fs::create_dir_all(&sub).unwrap();
+            if !watched_first {
+                std::fs::write(&file, "").unwrap();
+            }
+
+            let kinds: Vec<_> = drain_events(&mut event_loop, &rx)
+                .into_iter()
+                .filter(|event| event.paths == [file.clone()])
+                .map(|event| event.kind)
+                .filter(|kind| kind.is_create() || kind.is_remove())
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    EventKind::Create(CreateKind::File),
+                    EventKind::Remove(RemoveKind::File),
+                    EventKind::Create(CreateKind::File),
+                ],
+                "watched first: {watched_first}"
+            );
+        }
     }
 
     #[test]
