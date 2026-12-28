@@ -243,6 +243,7 @@ struct SharedDebounceData<T> {
 }
 
 const RENAME: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+const RENAME_FROM: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::From));
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Queue {
@@ -308,11 +309,19 @@ impl Queue {
         })
     }
 
+    /// Splits off the events that follow the last `from` event. They belong to what is at the path
+    /// now, and the others to what the rename took away.
+    fn split_after_from(&mut self) -> VecDeque<DebouncedEvent> {
+        let from = self
+            .events
+            .iter()
+            .rposition(|event| event.kind == RENAME_FROM);
+        self.events.split_off(from.map_or(0, |index| index + 1))
+    }
+
     /// Whether an unpaired rename took away what was at the path, so that anything there is new.
     fn was_vacated(&self) -> bool {
-        self.events
-            .iter()
-            .any(|event| event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+        self.events.iter().any(|event| event.kind == RENAME_FROM)
     }
 
     fn was_removed(&self) -> bool {
@@ -899,8 +908,15 @@ impl<T: FileIdCache> DebounceDataInner<T> {
             .remove_entry(&path)
             .unwrap_or_else(|| (path.clone(), Queue::default()));
 
+        // The path can be in use again before the destination of the rename is known.
+        let mut later = source_queue.split_after_from();
+
         // remove rename `from` event
         source_queue.events.pop_back();
+
+        // The events up to an earlier, unpaired rename are not about what moves now.
+        let moving = source_queue.split_after_from();
+        let mut remaining = std::mem::replace(&mut source_queue.events, moving);
 
         // Attribute replacement removals to the destination watch.
         let user_data = event.user_data();
@@ -909,16 +925,16 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         let earlier = source_queue.take_rename();
         let mut original_time = earlier.as_ref().map_or(time, |rename| rename.time);
 
-        // split off remove or move out event and add it back to the events map
+        // split off remove event
         if source_queue.was_removed() {
-            let event = source_queue.events.pop_front().unwrap();
+            remaining.extend(source_queue.events.pop_front());
+        }
 
-            self.queues.insert(
-                event.paths[0].clone(),
-                Queue {
-                    events: [event].into(),
-                },
-            );
+        // add the events that are not about what moves back to the events map
+        remaining.append(&mut later);
+        if !remaining.is_empty() {
+            self.queues
+                .insert(path.clone(), Queue { events: remaining });
         }
 
         // When the source got its path, unless it already had it before the pending events.
@@ -2677,6 +2693,61 @@ mod tests {
 
         // The path exists again at the end.
         assert_eq!(flush(&mut state), [renamed_away, created("/watch/log")]);
+    }
+
+    fn renamed_from(path: &str, tracker: usize) -> Event {
+        file_event(EventKind::Modify(ModifyKind::Name(RenameMode::From)), path).set_tracker(tracker)
+    }
+
+    #[test]
+    fn an_unpaired_rename_stays_at_its_path_when_the_next_file_there_is_renamed() {
+        let mut state = file_state();
+        state.add_event(created("/watch/log"));
+        state.add_event(renamed_from("/watch/log", 1));
+        state.add_event(created("/watch/log"));
+        add_rename(&mut state, "/watch/log", "/watch/log2", 2);
+
+        assert_eq!(
+            flush(&mut state),
+            [
+                created("/watch/log"),
+                renamed_from("/watch/log", 1),
+                created("/watch/log2"),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn a_source_that_is_created_again_before_the_destination_is_known_is_reported(
+        #[values(false, true)] existed: bool,
+    ) {
+        let mut state = file_state();
+        if !existed {
+            state.add_event(created("/watch/log"));
+        }
+        state.add_event(renamed_from("/watch/log", 1));
+        state.add_event(created("/watch/log"));
+        state.add_event(
+            file_event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                "/watch/old",
+            )
+            .set_tracker(1),
+        );
+
+        let mut events = flush(&mut state);
+        if existed {
+            assert_eq!(
+                events,
+                [
+                    renamed("/watch/log", "/watch/old", 1),
+                    created("/watch/log")
+                ]
+            );
+        } else {
+            events.sort_by(|a, b| a.paths.cmp(&b.paths));
+            assert_eq!(events, [created("/watch/log"), created("/watch/old")]);
+        }
     }
 
     #[test]
