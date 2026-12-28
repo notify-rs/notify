@@ -914,6 +914,13 @@ impl<T: FileIdCache> DebounceDataInner<T> {
             );
         }
 
+        // When the source got its path, unless it already had it before the pending events.
+        let arrived = if source_queue.was_created() {
+            source_queue.events.front().map(|event| event.time)
+        } else {
+            earlier.as_ref().map(|rename| rename.time)
+        };
+
         // update paths
         for e in &mut source_queue.events {
             e.paths = vec![event.paths[0].clone()];
@@ -921,8 +928,8 @@ impl<T: FileIdCache> DebounceDataInner<T> {
 
         // A path between a creation or an earlier rename and this rename is never delivered, so the
         // queued events below it must not name it either.
-        let moved = (source_queue.was_created() || earlier.is_some())
-            .then(|| take_descendants(&mut self.queues, &path).collect::<Vec<_>>())
+        let moved = arrived
+            .map(|arrived| self.take_events_below(&path, arrived))
             .filter(|moved| !moved.is_empty())
             .map(|moved| (moved, path.clone(), event.paths[0].clone()));
 
@@ -985,6 +992,20 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         if let Some((moved, from, to)) = moved {
             self.move_queues(moved, &from, &to);
         }
+    }
+
+    /// Takes the events below the directory that arrived at `path` at `arrived`. Earlier events
+    /// belong to a directory that had the path before.
+    fn take_events_below(&mut self, path: &Path, arrived: Instant) -> Vec<(PathBuf, Queue)> {
+        let (current, earlier): (Vec<_>, Vec<_>) = take_descendants(&mut self.queues, path)
+            .partition(|(_, queue)| {
+                queue
+                    .events
+                    .front()
+                    .is_some_and(|event| event.time >= arrived)
+            });
+        self.queues.extend(earlier);
+        current
     }
 
     /// Queues events taken from below `from` again, with their paths moved below `to`.
@@ -2674,6 +2695,26 @@ mod tests {
 
         state.add_event(removed("/watch/a"));
         assert_eq!(flush(&mut state), [removed("/watch/a")]);
+    }
+
+    #[test]
+    fn events_below_a_replaced_directory_do_not_follow_its_replacement() {
+        let mut state = file_state();
+        state.add_event(removed("/watch/a/file"));
+        MockTime::advance(Duration::from_millis(1));
+        add_rename(&mut state, "/watch/a", "/watch/b", 1);
+        MockTime::advance(Duration::from_millis(1));
+        state.add_event(created("/watch/a"));
+        add_rename(&mut state, "/watch/a", "/watch/c", 2);
+
+        assert_eq!(
+            flush(&mut state),
+            [
+                removed("/watch/a/file"),
+                renamed("/watch/a", "/watch/b", 1),
+                created("/watch/c"),
+            ]
+        );
     }
 
     #[test]
