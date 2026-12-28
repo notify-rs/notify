@@ -415,6 +415,15 @@ pub(crate) mod test;
 ///     }
 /// }
 /// ```
+///
+/// # Deadlocks
+///
+/// Do not call methods of a [`Watcher`] from its own event handler. They can wait for the thread
+/// that is running the handler and never return.
+///
+/// A handler that blocks, for example on a full bounded channel, can also block calls such as
+/// [`Watcher::watch`] and [`Watcher::unwatch`] on other threads until it returns. If the thread that
+/// receives the events also makes these calls, use an unbounded channel.
 pub trait EventHandler: Send + 'static {
     /// Handles an event.
     fn handle_event(&mut self, event: Result<Event>);
@@ -533,6 +542,9 @@ pub trait Watcher {
     ///
     /// For rename, move, and deletion behavior, see
     /// [Changes to watched paths](crate#changes-to-watched-paths).
+    ///
+    /// Do not call this method from the watcher's own event handler, see
+    /// [`EventHandler`](EventHandler#deadlocks).
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()>;
 
     /// Begin watching a path with per-path settings.
