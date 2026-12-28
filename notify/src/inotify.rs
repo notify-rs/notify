@@ -1213,6 +1213,9 @@ impl EventLoop {
         // after, and so can also have a queued native CREATE. Synthesized events may therefore
         // duplicate native ones, but nothing that still exists goes unreported.
         for (index, path) in paths.into_iter().enumerate() {
+            if index > 0 && index % 1024 == 0 {
+                self.buffer_inotify_events()?;
+            }
             let mut created_path = None;
             let path = match path {
                 Ok(Walked::File(path)) => {
@@ -1268,9 +1271,6 @@ impl EventLoop {
                 }
             }
             watch_self = false;
-            if (index + 1) % 1024 == 0 {
-                self.buffer_inotify_events()?;
-            }
         }
 
         Ok(())
@@ -5659,6 +5659,28 @@ mod tests {
             creations(events, root),
             [(CreateKind::File, "new/file".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_walk_that_finds_many_files_buffers_native_events() {
+        let tmpdir = testdir();
+        let root = tmpdir.path();
+        let (mut event_loop, _rx) = test_event_loop_with_events();
+        watch(&mut event_loop, root, recursive_watch());
+        std::fs::write(root.join("native"), "").unwrap();
+
+        let file = WatchPath::new(&root.join("file"), None).unwrap();
+        event_loop
+            .add_watches_for_paths(
+                WatchPath::new(root, None).unwrap(),
+                (0..2000).map(|_| Ok(Walked::File(file.clone()))),
+                true,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert!(!event_loop.pending_events.is_empty());
     }
 
     #[test]
