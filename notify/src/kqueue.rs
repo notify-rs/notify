@@ -399,6 +399,8 @@ impl EventLoop {
         let mut is_changed_dir = true;
         let mut dirs = vec![dir];
         let mut entries = Vec::new();
+        // Entries that were already reported, but are only watched now.
+        let mut known = HashSet::new();
         while !*abort && (!dirs.is_empty() || !entries.is_empty()) {
             for dir in std::mem::take(&mut dirs) {
                 match self.untracked_entries(&dir, !is_changed_dir, errors) {
@@ -425,10 +427,12 @@ impl EventLoop {
                 if self.watches.contains_key(&entry.absolute) {
                     continue;
                 }
-                let was_known = self.unwatched.contains(&entry.absolute);
-                if was_known && !is_changed_dir {
-                    // This batch has just tried to watch it.
-                    continue;
+                if self.unwatched.contains(&entry.absolute) {
+                    if !is_changed_dir {
+                        // This batch has just tried to watch it.
+                        continue;
+                    }
+                    known.insert(entry.absolute.clone());
                 }
                 if !*abort
                     && let Err(err) = self.add_watch_entries(entry.clone(), true, false, errors)
@@ -437,16 +441,17 @@ impl EventLoop {
                     *abort = true;
                 }
                 self.note_unwatched(&entry.absolute);
-                let is_known = self.watches.contains_key(&entry.absolute)
-                    || self.unwatched.contains(&entry.absolute);
-                if !is_known {
+                if !self.watches.contains_key(&entry.absolute)
+                    && !self.unwatched.contains(&entry.absolute)
+                {
                     // It was gone before it could be watched. If there is something of that name
                     // again, the directory has another write.
+                    if known.remove(&entry.absolute) {
+                        changes.push(entry_event(EventKind::Remove(RemoveKind::Any), &entry));
+                    }
                     continue;
                 }
-                if !was_known {
-                    found.push(entry.clone());
-                }
+                found.push(entry.clone());
                 let below = self.descendants(&entry.absolute);
                 found.extend(
                     below
@@ -482,19 +487,24 @@ impl EventLoop {
                 // A watch that is registered after its entry was removed never reports that.
                 if is_gone(&entry.absolute) {
                     self.unwatched.remove(&entry.absolute);
+                    if known.remove(&entry.absolute) {
+                        changes.push(entry_event(EventKind::Remove(RemoveKind::Any), &entry));
+                    }
                     if self.watches.contains_key(&entry.absolute) {
                         self.remove_watch(entry.absolute, true).ok();
                     }
                     continue;
                 }
-                let kind = if entry.absolute.is_dir() {
-                    CreateKind::Folder
-                } else if entry.absolute.is_file() {
-                    CreateKind::File
-                } else {
-                    CreateKind::Other
-                };
-                changes.push(entry_event(EventKind::Create(kind), &entry));
+                if !known.contains(&entry.absolute) {
+                    let kind = if entry.absolute.is_dir() {
+                        CreateKind::Folder
+                    } else if entry.absolute.is_file() {
+                        CreateKind::File
+                    } else {
+                        CreateKind::Other
+                    };
+                    changes.push(entry_event(EventKind::Create(kind), &entry));
+                }
                 // Entries that were created after this directory was read, but before its watch
                 // was registered, are only found by reading it again.
                 if self
@@ -2226,6 +2236,37 @@ mod tests {
         assert_eq!(created(&rx), [child.clone(), link.clone()]);
         assert!(event_loop.watches[&child].is_recursive);
         assert!(!event_loop.watches[&link].is_recursive);
+    }
+
+    #[test]
+    fn an_entry_that_can_be_watched_later_is_read_and_not_reported_again() {
+        let dir = testdir();
+        let child = dir.path().join("child");
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+        // It was there, but could not be watched at that moment.
+        event_loop.unwatched.insert(child.clone());
+        let entry = child.join("entry");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(&entry, "").unwrap();
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [entry]);
+        assert!(event_loop.unwatched.is_empty());
+
+        // Its removal is still reported, whether or not it had a watch.
+        std::fs::remove_dir_all(&child).unwrap();
+        event_loop.handle_kqueue();
+        event_loop.unwatched.insert(child.clone());
+        std::fs::write(dir.path().join("other"), "").unwrap();
+        event_loop.handle_kqueue();
+        let removals = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| event.kind.is_remove() && event.paths == [child.clone()])
+            .count();
+        assert_eq!(removals, 2);
     }
 
     // rmdir and mkdir of the same name can arrive in one batch. The scan for new entries has to
