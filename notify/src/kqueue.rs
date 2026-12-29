@@ -520,22 +520,37 @@ impl EventLoop {
         self.kqueue.watch().map_err(map_kqueue_io_error)?;
         let mut replaced = Vec::new();
         for (path, id) in added {
-            let is_same = match metadata(&path) {
-                Ok(metadata) => file_id(&metadata) == id,
-                Err(err) => !is_gone_error(&err),
+            // Removing the watch of a directory has removed those of its entries.
+            let Some(watch) = self.watches.get(&path) else {
+                continue;
             };
-            if is_same {
+            if watch.is_user_watch {
                 continue;
             }
-            // Removing the watch of a directory has removed those of its entries.
-            if let Some(watch) = self.watches.get(&path)
-                && !watch.is_user_watch
-            {
+            let is_same = match self.entry_metadata(&path) {
+                // The entry can also have been replaced after a walk saw that it's a directory, or
+                // that it isn't, and before it was opened.
+                Ok((metadata, is_dir)) => file_id(&metadata) == id && watch.is_recursive == is_dir,
+                Err(err) => !is_gone_error(&err),
+            };
+            if !is_same {
                 replaced.push(watch_path(&path, watch));
                 self.remove_watch(path, true).ok();
             }
         }
         Ok(replaced)
+    }
+
+    /// The metadata of what an entry leads to, and whether a walk enters it.
+    fn entry_metadata(&self, path: &Path) -> io::Result<(std::fs::Metadata, bool)> {
+        let entry = std::fs::symlink_metadata(path)?;
+        if entry.is_symlink() {
+            let target = metadata(path)?;
+            let is_entered = self.follow_symlinks && target.is_dir();
+            return Ok((target, is_entered));
+        }
+        let is_dir = entry.is_dir();
+        Ok((entry, is_dir))
     }
 
     /// Remembers whether an entry of a recursively watched directory could not be watched.
@@ -2184,6 +2199,33 @@ mod tests {
         std::fs::write(&entry, "").unwrap();
         event_loop.handle_kqueue();
         assert_eq!(created(&rx), [entry]);
+    }
+
+    #[test]
+    fn a_file_that_became_a_directory_during_the_walk_is_added_again() {
+        let dir = testdir();
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+        // The walk has seen a file, and what's opened is a directory.
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        event_loop
+            .add_single_watch(WatchPath::new(&child, None).unwrap(), false, false)
+            .unwrap();
+        let again = event_loop.register_watches().unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].absolute, child);
+
+        // A link to a directory isn't entered, so it's fine as it is.
+        event_loop.follow_symlinks = false;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&child, &link).unwrap();
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [child.clone(), link.clone()]);
+        assert!(event_loop.watches[&child].is_recursive);
+        assert!(!event_loop.watches[&link].is_recursive);
     }
 
     // rmdir and mkdir of the same name can arrive in one batch. The scan for new entries has to
