@@ -1689,133 +1689,140 @@ mod tests {
     use notify::event::{CreateKind, DataChange};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
-    use tempfile::{TempDir, tempdir};
+    use tempfile::tempdir;
     use testing::TestCase;
     use time::MockTime;
 
-    const RENAME_ANY: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
-    const MODIFY_CONTENT: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+    #[cfg(not(target_family = "wasm"))]
+    mod renames_without_a_direction {
+        use super::*;
+        use pretty_assertions::assert_eq;
+        use tempfile::TempDir;
 
-    /// A debouncer for a directory with the file `old`.
-    fn watched_file() -> (TempDir, PathBuf, DebounceDataInner<FileIdMap>) {
-        let dir = tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        fs::write(root.join("old"), "").unwrap();
-        MockTime::set_time(now());
-        let mut state = DebounceDataInner::new(FileIdMap::new(), Duration::from_millis(50));
-        state.cache.add_path(&root, RecursiveMode::Recursive);
-        state.roots = VecDeque::from([WatchRoot {
-            path: root.clone(),
-            recursive_mode: RecursiveMode::Recursive,
-        }]);
-        (dir, root, state)
-    }
+        const RENAME_ANY: EventKind = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        const MODIFY_CONTENT: EventKind = EventKind::Modify(ModifyKind::Data(DataChange::Content));
 
-    fn add(state: &mut DebounceDataInner<FileIdMap>, kind: EventKind, path: &Path) {
-        state.add_event(Event::new(kind).add_path(path.into()));
-    }
-
-    fn deliver(state: &mut DebounceDataInner<FileIdMap>) -> Vec<(EventKind, Vec<PathBuf>)> {
-        MockTime::advance(Duration::from_millis(100));
-        let events = state.debounced_events().into_iter();
-        events.map(|e| (e.kind, e.paths.clone())).collect()
-    }
-
-    #[test]
-    fn a_rename_without_a_direction_is_reported_once() {
-        let (_dir, root, mut state) = watched_file();
-        let (old, new) = (root.join("old"), root.join("new"));
-
-        add(&mut state, MODIFY_CONTENT, &old);
-        fs::rename(&old, &new).unwrap();
-        // FSEvents repeats the modification after each side of the rename.
-        for path in [&old, &new] {
-            add(&mut state, RENAME_ANY, path);
-            add(&mut state, MODIFY_CONTENT, path);
+        /// A debouncer for a directory with the file `old`.
+        fn watched_file() -> (TempDir, PathBuf, DebounceDataInner<FileIdMap>) {
+            let dir = tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::write(root.join("old"), "").unwrap();
+            MockTime::set_time(now());
+            let mut state = DebounceDataInner::new(FileIdMap::new(), Duration::from_millis(50));
+            state.cache.add_path(&root, RecursiveMode::Recursive);
+            state.roots = VecDeque::from([WatchRoot {
+                path: root.clone(),
+                recursive_mode: RecursiveMode::Recursive,
+            }]);
+            (dir, root, state)
         }
 
-        assert_eq!(
-            deliver(&mut state),
-            [
-                (RENAME, vec![old, new.clone()]),
-                (MODIFY_CONTENT, vec![new]),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_repeated_creation_does_not_hide_a_rename_or_a_removal() {
-        let (_dir, root, mut state) = watched_file();
-        let (old, new) = (root.join("old"), root.join("new"));
-        let created = EventKind::Create(CreateKind::File);
-        let removed = EventKind::Remove(RemoveKind::File);
-
-        add(&mut state, created, &old);
-        assert_eq!(deliver(&mut state), [(created, vec![old.clone()])]);
-
-        fs::rename(&old, &new).unwrap();
-        for path in [&old, &new] {
-            add(&mut state, created, path);
-            add(&mut state, RENAME_ANY, path);
+        fn add(state: &mut DebounceDataInner<FileIdMap>, kind: EventKind, path: &Path) {
+            state.add_event(Event::new(kind).add_path(path.into()));
         }
-        assert_eq!(deliver(&mut state), [(RENAME, vec![old, new.clone()])]);
 
-        fs::remove_file(&new).unwrap();
-        add(&mut state, created, &new);
-        add(&mut state, removed, &new);
-        assert_eq!(deliver(&mut state), [(removed, vec![new])]);
-    }
+        fn deliver(state: &mut DebounceDataInner<FileIdMap>) -> Vec<(EventKind, Vec<PathBuf>)> {
+            MockTime::advance(Duration::from_millis(100));
+            let events = state.debounced_events().into_iter();
+            events.map(|e| (e.kind, e.paths.clone())).collect()
+        }
 
-    #[test]
-    fn a_modification_after_an_unpaired_rename_is_reported_before_it() {
-        let (_dir, root, mut state) = watched_file();
-        let old = root.join("old");
+        #[test]
+        fn a_rename_without_a_direction_is_reported_once() {
+            let (_dir, root, mut state) = watched_file();
+            let (old, new) = (root.join("old"), root.join("new"));
 
-        let elsewhere = tempdir().unwrap();
-        fs::rename(&old, elsewhere.path().join("new")).unwrap();
-        add(&mut state, RENAME_ANY, &old);
-        add(&mut state, MODIFY_CONTENT, &old);
+            add(&mut state, MODIFY_CONTENT, &old);
+            fs::rename(&old, &new).unwrap();
+            // FSEvents repeats the modification after each side of the rename.
+            for path in [&old, &new] {
+                add(&mut state, RENAME_ANY, path);
+                add(&mut state, MODIFY_CONTENT, path);
+            }
 
-        assert_eq!(
-            deliver(&mut state),
-            [
-                (MODIFY_CONTENT, vec![old.clone()]),
-                (RENAME_FROM, vec![old]),
-            ]
-        );
-    }
+            assert_eq!(
+                deliver(&mut state),
+                [
+                    (RENAME, vec![old, new.clone()]),
+                    (MODIFY_CONTENT, vec![new]),
+                ]
+            );
+        }
 
-    #[test]
-    fn a_modification_of_a_new_file_stays_after_a_rename() {
-        let (_dir, root, mut state) = watched_file();
-        let (old, new) = (root.join("old"), root.join("new"));
+        #[test]
+        fn a_repeated_creation_does_not_hide_a_rename_or_a_removal() {
+            let (_dir, root, mut state) = watched_file();
+            let (old, new) = (root.join("old"), root.join("new"));
+            let created = EventKind::Create(CreateKind::File);
+            let removed = EventKind::Remove(RemoveKind::File);
 
-        fs::rename(&old, &new).unwrap();
-        add(&mut state, RENAME_ANY, &old);
-        // The creation can be missing, if the event mask excludes it.
-        fs::write(&old, "new").unwrap();
-        add(&mut state, MODIFY_CONTENT, &old);
-        add(&mut state, RENAME_ANY, &new);
+            add(&mut state, created, &old);
+            assert_eq!(deliver(&mut state), [(created, vec![old.clone()])]);
 
-        assert_eq!(
-            deliver(&mut state),
-            [
-                (RENAME, vec![old.clone(), new]),
-                (MODIFY_CONTENT, vec![old]),
-            ]
-        );
-    }
+            fs::rename(&old, &new).unwrap();
+            for path in [&old, &new] {
+                add(&mut state, created, path);
+                add(&mut state, RENAME_ANY, path);
+            }
+            assert_eq!(deliver(&mut state), [(RENAME, vec![old, new.clone()])]);
 
-    #[cfg(unix)]
-    #[test]
-    fn a_broken_symlink_that_moves_in_is_not_gone() {
-        let (_dir, root, mut state) = watched_file();
-        let link = root.join("link");
+            fs::remove_file(&new).unwrap();
+            add(&mut state, created, &new);
+            add(&mut state, removed, &new);
+            assert_eq!(deliver(&mut state), [(removed, vec![new])]);
+        }
 
-        std::os::unix::fs::symlink("missing", &link).unwrap();
-        add(&mut state, RENAME_ANY, &link);
+        #[test]
+        fn a_modification_after_an_unpaired_rename_is_reported_before_it() {
+            let (_dir, root, mut state) = watched_file();
+            let old = root.join("old");
 
-        assert_eq!(deliver(&mut state), [(RENAME_ANY, vec![link])]);
+            let elsewhere = tempdir().unwrap();
+            fs::rename(&old, elsewhere.path().join("new")).unwrap();
+            add(&mut state, RENAME_ANY, &old);
+            add(&mut state, MODIFY_CONTENT, &old);
+
+            assert_eq!(
+                deliver(&mut state),
+                [
+                    (MODIFY_CONTENT, vec![old.clone()]),
+                    (RENAME_FROM, vec![old]),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_modification_of_a_new_file_stays_after_a_rename() {
+            let (_dir, root, mut state) = watched_file();
+            let (old, new) = (root.join("old"), root.join("new"));
+
+            fs::rename(&old, &new).unwrap();
+            add(&mut state, RENAME_ANY, &old);
+            // The creation can be missing, if the event mask excludes it.
+            fs::write(&old, "new").unwrap();
+            add(&mut state, MODIFY_CONTENT, &old);
+            add(&mut state, RENAME_ANY, &new);
+
+            assert_eq!(
+                deliver(&mut state),
+                [
+                    (RENAME, vec![old.clone(), new]),
+                    (MODIFY_CONTENT, vec![old]),
+                ]
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_broken_symlink_that_moves_in_is_not_gone() {
+            let (_dir, root, mut state) = watched_file();
+            let link = root.join("link");
+
+            std::os::unix::fs::symlink("missing", &link).unwrap();
+            add(&mut state, RENAME_ANY, &link);
+
+            assert_eq!(deliver(&mut state), [(RENAME_ANY, vec![link])]);
+        }
     }
 
     #[rstest]
