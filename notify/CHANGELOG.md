@@ -8,6 +8,7 @@
 - FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
 - FIX: [kqueue] report every new entry of a recursively watched directory, and what is already in new directories, instead of only the first entry that is found
+- FIX: [kqueue] watch the right file when an entry is replaced while its watch is being added
 
 [#1143]: https://github.com/notify-rs/notify/issues/1143
 
