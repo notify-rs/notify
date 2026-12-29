@@ -360,11 +360,13 @@ impl EventLoop {
             }
             // A scan finds what is there now. It is reported after the other events, which can
             // include the removal of an earlier entry with the same name.
-            match self.add_new_entries(dir, &mut errors, &mut abort_additions) {
-                Ok(created) if created.is_empty() => events.push(event),
-                Ok(created) => events.extend(created),
-                // The error is reported instead.
-                Err(()) => {}
+            // If this fails, the error is reported instead.
+            if let Ok(changes) = self.add_new_entries(dir, &mut errors, &mut abort_additions) {
+                let has_new = changes.iter().any(|change| change.kind.is_create());
+                events.extend(changes);
+                if !has_new {
+                    events.push(event);
+                }
             }
         }
 
@@ -382,7 +384,8 @@ impl EventLoop {
         }
     }
 
-    /// Watches the new entries of a directory and everything in them, and returns their creation.
+    /// Watches the new entries of a directory and everything in them, and returns their creation,
+    /// and the removal of entries that had no watch to report it.
     ///
     /// Fails if the directory cannot be read. Once the watch limit is reached, `abort` is set, and
     /// the entries that are already found are reported without being watched.
@@ -392,14 +395,21 @@ impl EventLoop {
         errors: &mut WatchErrors,
         abort: &mut bool,
     ) -> std::result::Result<Vec<Event>, ()> {
-        let mut created = Vec::new();
+        let mut changes = Vec::new();
         let mut is_changed_dir = true;
         let mut dirs = vec![dir];
         let mut entries = Vec::new();
         while !*abort && (!dirs.is_empty() || !entries.is_empty()) {
             for dir in std::mem::take(&mut dirs) {
                 match self.untracked_entries(&dir, !is_changed_dir, errors) {
-                    Ok(Some(untracked)) => entries.extend(untracked),
+                    Ok(Some((untracked, gone))) => {
+                        entries.extend(untracked);
+                        changes.extend(
+                            gone.into_iter().map(|entry| {
+                                entry_event(EventKind::Remove(RemoveKind::Any), &entry)
+                            }),
+                        );
+                    }
                     Ok(None) if is_changed_dir => return Err(()),
                     Ok(None) => {}
                     Err(err) => {
@@ -427,6 +437,13 @@ impl EventLoop {
                     *abort = true;
                 }
                 self.note_unwatched(&entry.absolute);
+                let is_known = self.watches.contains_key(&entry.absolute)
+                    || self.unwatched.contains(&entry.absolute);
+                if !is_known {
+                    // It was gone before it could be watched. If there is something of that name
+                    // again, the directory has another write.
+                    continue;
+                }
                 if !was_known {
                     found.push(entry.clone());
                 }
@@ -477,12 +494,7 @@ impl EventLoop {
                 } else {
                     CreateKind::Other
                 };
-                let mut event =
-                    Event::new(EventKind::Create(kind)).add_path(entry.requested.clone());
-                if let Some(user_data) = entry.user_data {
-                    event = event.set_user_data(user_data);
-                }
-                created.push(event);
+                changes.push(entry_event(EventKind::Create(kind), &entry));
                 // Entries that were created after this directory was read, but before its watch
                 // was registered, are only found by reading it again.
                 if self
@@ -494,7 +506,7 @@ impl EventLoop {
                 }
             }
         }
-        Ok(created)
+        Ok(changes)
     }
 
     /// Registers the watches that were added, and returns the entries that have to be added again.
@@ -535,7 +547,8 @@ impl EventLoop {
         }
     }
 
-    /// The entries of a directory that have no watch, or `None` if it cannot be read.
+    /// The entries of a directory that have no watch, and those that could not be watched and are
+    /// gone, or `None` if it cannot be read.
     ///
     /// If the directory is new, it's not an error that something else has replaced it: its watch
     /// reports that next.
@@ -544,7 +557,7 @@ impl EventLoop {
         dir: &WatchPath,
         is_new: bool,
         errors: &mut WatchErrors,
-    ) -> Result<Option<Vec<WatchPath>>> {
+    ) -> Result<Option<(Vec<WatchPath>, Vec<WatchPath>)>> {
         let entries = match std::fs::read_dir(&dir.absolute) {
             Ok(entries) => entries,
             Err(err) if is_new && err.kind() == io::ErrorKind::NotADirectory => return Ok(None),
@@ -594,7 +607,8 @@ impl EventLoop {
             }
         }
         self.unwatched.retain(|path| !gone.contains(path));
-        Ok(Some(paths))
+        let gone = gone.into_iter().map(|path| dir.child(path)).collect();
+        Ok(Some((paths, gone)))
     }
 
     fn add_watch(
@@ -1019,6 +1033,14 @@ fn is_gone_error(err: &io::Error) -> bool {
 /// The device and inode, which nothing else has while the file exists or is open.
 fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
+}
+
+fn entry_event(kind: EventKind, entry: &WatchPath) -> Event {
+    let event = Event::new(kind).add_path(entry.requested.clone());
+    match entry.user_data {
+        Some(user_data) => event.set_user_data(user_data),
+        None => event,
+    }
 }
 
 fn watch_path(path: &Path, watch: &Watch) -> WatchPath {
@@ -1996,7 +2018,10 @@ mod tests {
         // Another one of the same name is new.
         std::fs::remove_file(&new).unwrap();
         event_loop.handle_kqueue();
-        assert!(created(&rx).is_empty());
+        let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+        assert_eq!(events[0].kind, EventKind::Remove(RemoveKind::Any));
+        assert_eq!(events[0].paths, std::slice::from_ref(&new));
+        assert!(!events.iter().any(|event| event.kind.is_create()));
         let new = fifo("b-new");
         event_loop.handle_kqueue();
         assert_eq!(created(&rx), [new]);
@@ -2027,6 +2052,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "dragonfly",
+        ignore = "DragonFly's tmpfs has no event for a directory that is replaced by a rename"
+    )]
     fn a_replacement_is_created_after_the_removal() {
         let dir = testdir();
         let child = dir.path().join("child");
