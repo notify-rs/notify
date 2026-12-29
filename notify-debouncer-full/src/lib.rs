@@ -755,6 +755,12 @@ impl<T: FileIdCache> DebounceDataInner<T> {
         };
 
         match &event.kind {
+            // FSEvents repeats the creation of a file with its later changes for a while, even when
+            // that creation was already delivered. Queueing it again would hide that the file was
+            // renamed or removed.
+            EventKind::Create(_) if self.cache.cached_file_id(path).is_some() && is_gone(path) => {
+                log::trace!("skipping the creation of a known path that is gone: {event:?}");
+            }
             EventKind::Create(_) => {
                 self.add_event_path(path);
 
@@ -1735,6 +1741,29 @@ mod tests {
                 (MODIFY_CONTENT, vec![new]),
             ]
         );
+    }
+
+    #[test]
+    fn a_repeated_creation_does_not_hide_a_rename_or_a_removal() {
+        let (_dir, root, mut state) = watched_file();
+        let (old, new) = (root.join("old"), root.join("new"));
+        let created = EventKind::Create(CreateKind::File);
+        let removed = EventKind::Remove(RemoveKind::File);
+
+        add(&mut state, created, &old);
+        assert_eq!(deliver(&mut state), [(created, vec![old.clone()])]);
+
+        fs::rename(&old, &new).unwrap();
+        for path in [&old, &new] {
+            add(&mut state, created, path);
+            add(&mut state, RENAME_ANY, path);
+        }
+        assert_eq!(deliver(&mut state), [(RENAME, vec![old, new.clone()])]);
+
+        fs::remove_file(&new).unwrap();
+        add(&mut state, created, &new);
+        add(&mut state, removed, &new);
+        assert_eq!(deliver(&mut state), [(removed, vec![new])]);
     }
 
     #[test]
