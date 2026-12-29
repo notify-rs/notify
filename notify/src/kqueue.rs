@@ -9,7 +9,7 @@ use super::{
     Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, WatchedPath,
     Watcher,
 };
-use crate::paths::{WatchPath, absolute_path, reported_path};
+use crate::paths::{WatchPath, absolute_path};
 use crate::walk::{
     WalkFailure,
     recursive::{
@@ -49,6 +49,10 @@ struct EventLoop {
     /// The paths in `watches`, ordered so that removing a directory finds the watches below it
     /// without scanning every watch.
     watch_paths: BTreeSet<PathBuf>,
+    /// Entries of recursively watched directories that exist, but could not be watched, such as
+    /// unreadable files and special files. They are not reported as created again when something
+    /// else changes in their directory.
+    unwatched: BTreeSet<PathBuf>,
     follow_symlinks: bool,
     event_kinds: EventKindMask,
 }
@@ -78,6 +82,12 @@ impl WatchErrors {
     fn handle(&mut self, error: Error, absolute: Option<&Path>, is_user_watch: bool) -> Result<()> {
         if is_user_watch {
             return Err(error);
+        }
+        // The directory of this entry can have been replaced by a file since it was read.
+        if matches!(&error.kind, ErrorKind::Io(err) if err.kind() == io::ErrorKind::NotADirectory)
+            && absolute.is_some_and(is_gone)
+        {
+            return Ok(());
         }
         match WalkFailure::of(&error.kind) {
             WalkFailure::Skip => {}
@@ -120,6 +130,7 @@ impl EventLoop {
             event_handler,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
+            unwatched: BTreeSet::new(),
             follow_symlinks,
             event_kinds,
         };
@@ -215,10 +226,10 @@ impl EventLoop {
 
     fn handle_kqueue(&mut self) {
         let mut remove_watches = Vec::new();
-        let mut refresh_dirs = Vec::new();
-        let mut pending_events = Vec::new();
+        let mut events = Vec::new();
+        // The event of each is replaced by the creation of its new entries, if there are any.
+        let mut directory_writes = Vec::new();
         let mut errors = WatchErrors::default();
-        let mut abort_additions = false;
 
         while let Some(event) = self.kqueue.poll(None) {
             log::trace!("kqueue event: {event:?}");
@@ -233,12 +244,12 @@ impl EventLoop {
                     let event_path = watch
                         .map(|watch| watch.reported_path.clone())
                         .unwrap_or_else(|| path.clone());
-                    let event = match data {
+                    let mut event = match data {
                         // kqueue does not report the deleted entry's type, and watches
                         // do not retain it, so removals use RemoveKind::Any.
                         kqueue::Vnode::Delete => {
                             remove_watches.push((path.clone(), true));
-                            Ok(Event::new(EventKind::Remove(RemoveKind::Any)).add_path(event_path))
+                            Event::new(EventKind::Remove(RemoveKind::Any)).add_path(event_path)
                         }
 
                         // A write to a recursively watched directory may mean that a new file
@@ -249,59 +260,33 @@ impl EventLoop {
                         kqueue::Vnode::Write
                             if watch.is_some_and(|watch| watch.is_recursive) && path.is_dir() =>
                         {
-                            if !abort_additions {
-                                refresh_dirs.push(WatchPath::from_parts(
-                                    path.clone(),
-                                    event_path.clone(),
-                                    watch.and_then(|watch| watch.user_data),
-                                ));
+                            let user_data = watch.and_then(|watch| watch.user_data);
+                            let mut event =
+                                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                                    .add_path(event_path.clone());
+                            if let Some(user_data) = user_data {
+                                event = event.set_user_data(user_data);
                             }
-                            let error_path = event_path.clone();
-                            // find which file is new in the directory by comparing it with our
-                            // list of known watches
-                            std::fs::read_dir(&path)
-                                .map(|dir| {
-                                    dir.filter_map(std::result::Result::ok)
-                                        .map(|f| f.path())
-                                        .find(|f| !self.watches.contains_key(f))
-                                })
-                                .map(|file| {
-                                    if let Some(file) = file {
-                                        let reported_file =
-                                            reported_path(&path, &event_path, &file);
-                                        Event::new(EventKind::Create(if file.is_dir() {
-                                            CreateKind::Folder
-                                        } else if file.is_file() {
-                                            CreateKind::File
-                                        } else {
-                                            CreateKind::Other
-                                        }))
-                                        .add_path(reported_file)
-                                    } else {
-                                        Event::new(EventKind::Modify(ModifyKind::Data(
-                                            DataChange::Any,
-                                        )))
-                                        .add_path(event_path)
-                                    }
-                                })
-                                .map_err(|err| map_kqueue_io_error(err).add_path(error_path))
+                            let dir = WatchPath::from_parts(path, event_path, user_data);
+                            directory_writes.push((dir, event));
+                            continue;
                         }
 
                         // data was written to this file
-                        kqueue::Vnode::Write => Ok(Event::new(EventKind::Modify(
-                            ModifyKind::Data(DataChange::Any),
-                        ))
-                        .add_path(event_path)),
+                        kqueue::Vnode::Write => {
+                            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                                .add_path(event_path)
+                        }
 
                         /*
                         Extend and Truncate are just different names for the same
                         operation, extend is only used on FreeBSD, truncate everywhere
                         else
                         */
-                        kqueue::Vnode::Extend | kqueue::Vnode::Truncate => Ok(Event::new(
-                            EventKind::Modify(ModifyKind::Data(DataChange::Size)),
-                        )
-                        .add_path(event_path)),
+                        kqueue::Vnode::Extend | kqueue::Vnode::Truncate => {
+                            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Size)))
+                                .add_path(event_path)
+                        }
 
                         /*
                         this kevent has the same problem as the delete kevent. The
@@ -310,61 +295,40 @@ impl EventLoop {
                         able of delete. In this case it would somewhat expensive to
                         keep track and compare ever peace of metadata for every file
                         */
-                        kqueue::Vnode::Attrib => Ok(Event::new(EventKind::Modify(
-                            ModifyKind::Metadata(MetadataKind::Any),
-                        ))
-                        .add_path(event_path)),
+                        kqueue::Vnode::Attrib => {
+                            Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+                                .add_path(event_path)
+                        }
 
                         // The link count changed, for example because a subdirectory was created
                         // or removed. mkdir, rmdir and rename also post NOTE_WRITE on the
                         // directory. The NOTE_WRITE handler adds watches for the new entries.
                         kqueue::Vnode::Link => {
-                            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(event_path))
+                            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(event_path)
                         }
 
                         // Kqueue not provide us with the information necessary to provide
                         // the new file name to the event.
                         kqueue::Vnode::Rename => {
                             remove_watches.push((path.clone(), true));
-                            Ok(
-                                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
-                                    .add_path(event_path),
-                            )
+                            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                                .add_path(event_path)
                         }
 
                         // Access to the file was revoked via revoke(2) or the underlying file system was unmounted.
                         kqueue::Vnode::Revoke => {
                             remove_watches.push((path.clone(), true));
-                            Ok(Event::new(EventKind::Remove(RemoveKind::Any)).add_path(event_path))
+                            Event::new(EventKind::Remove(RemoveKind::Any)).add_path(event_path)
                         }
 
                         // On different BSD variants, different extra events may be present
                         #[allow(unreachable_patterns)]
-                        _ => Ok(Event::new(EventKind::Other)),
+                        _ => Event::new(EventKind::Other),
                     };
-                    // Filter events based on EventKindMask
-                    // Errors always pass through, OK events only if they match the mask
-                    match event {
-                        Ok(e) if !self.event_kinds.matches(&e.kind) => {
-                            // Event filtered out
-                        }
-                        Ok(mut e) => {
-                            if let Some(user_data) = watch.and_then(|watch| watch.user_data) {
-                                e = e.set_user_data(user_data);
-                            }
-                            pending_events.push(Ok(e));
-                        }
-                        Err(err) => {
-                            let err =
-                                err.set_user_data_opt(watch.and_then(|watch| watch.user_data));
-                            if let Err(err) = errors.handle(err, Some(&path), false) {
-                                if !abort_additions {
-                                    errors.errors.push(err);
-                                }
-                                abort_additions = true;
-                            }
-                        }
+                    if let Some(user_data) = watch.and_then(|watch| watch.user_data) {
+                        event = event.set_user_data(user_data);
                     }
+                    events.push(event);
                 }
                 // as we don't add any other EVFILTER to kqueue we should never get here
                 kqueue::Event { ident: _, data: _ } => unreachable!(),
@@ -378,62 +342,168 @@ impl EventLoop {
         // Until the removals above run, an entry that was removed and created again under the
         // same name still has the watch of the removed entry. A scan before the removals would
         // skip the new entry.
-        let mut add_watches = Vec::new();
         let mut scanned = HashSet::new();
-        for dir in refresh_dirs {
+        let mut abort_additions = false;
+        for (dir, event) in directory_writes {
             if abort_additions {
-                break;
+                events.push(event);
+                continue;
             }
             // If the directory's watch was removed above, for example because the directory was
             // moved away, the path now names a different directory or nothing.
             if !self.watches.contains_key(&dir.absolute) || !scanned.insert(dir.absolute.clone()) {
                 continue;
             }
-            match self.untracked_entries(&dir, &mut errors) {
-                Ok(entries) => add_watches.extend(entries),
-                Err(err) => {
-                    errors.errors.push(err);
-                    abort_additions = true;
-                }
+            // A scan finds what is there now. It is reported after the other events, which can
+            // include the removal of an earlier entry with the same name.
+            match self.add_new_entries(dir, &mut errors, &mut abort_additions) {
+                Ok(created) if created.is_empty() => events.push(event),
+                Ok(created) => events.extend(created),
+                // The error is reported instead.
+                Err(()) => {}
             }
-        }
-
-        let watch_count = self.watches.len();
-        for path in add_watches {
-            if abort_additions {
-                break;
-            }
-            // Overlapping refreshes can discover an entry already added by another walk.
-            if self.watches.contains_key(&path.absolute) {
-                continue;
-            }
-            if let Err(err) = self.add_watch_entries(path, true, false, &mut errors) {
-                errors.errors.push(err);
-                abort_additions = true;
-            }
-        }
-
-        // watch() registers all watches, so call it once for the batch, including any watches
-        // added before a walk failed.
-        if self.watches.len() > watch_count
-            && let Err(err) = self.kqueue.watch()
-        {
-            errors.errors.push(map_kqueue_io_error(err));
         }
 
         // Apply recursive watch changes before reporting the events that caused them. Event
         // handlers may react to a newly created directory immediately; once its create event is
         // delivered, changes made by that handler must be covered by the new directory watch.
-        for event in errors.errors.into_iter().map(Err).chain(pending_events) {
-            self.event_handler.handle_event(event);
+        for error in errors.errors {
+            self.event_handler.handle_event(Err(error));
+        }
+        // Errors always pass through, events only if they match the mask.
+        for event in events {
+            if self.event_kinds.matches(&event.kind) {
+                self.event_handler.handle_event(Ok(event));
+            }
         }
     }
 
+    /// Watches the new entries of a directory and everything in them, and returns their creation.
+    ///
+    /// Fails if the directory cannot be read. Once the watch limit is reached, `abort` is set, and
+    /// the entries that are already found are reported without being watched.
+    fn add_new_entries(
+        &mut self,
+        dir: WatchPath,
+        errors: &mut WatchErrors,
+        abort: &mut bool,
+    ) -> std::result::Result<Vec<Event>, ()> {
+        let mut created = Vec::new();
+        let mut is_changed_dir = true;
+        let mut dirs = vec![dir];
+        while !dirs.is_empty() && !*abort {
+            let watch_count = self.watches.len();
+            let mut found = Vec::new();
+            for dir in std::mem::take(&mut dirs) {
+                let entries = match self.untracked_entries(&dir, errors) {
+                    Ok(Some(entries)) => entries,
+                    Ok(None) if is_changed_dir => return Err(()),
+                    Ok(None) => continue,
+                    Err(err) => {
+                        errors.errors.push(err);
+                        *abort = true;
+                        break;
+                    }
+                };
+                for entry in entries {
+                    // Another walk can have added it already.
+                    if self.watches.contains_key(&entry.absolute) {
+                        continue;
+                    }
+                    let was_known = self.unwatched.contains(&entry.absolute);
+                    if was_known && !is_changed_dir {
+                        // This batch has just tried to watch it.
+                        continue;
+                    }
+                    if !*abort
+                        && let Err(err) = self.add_watch_entries(entry.clone(), true, false, errors)
+                    {
+                        errors.errors.push(err);
+                        *abort = true;
+                    }
+                    self.note_unwatched(&entry.absolute);
+                    if !was_known {
+                        found.push(entry.clone());
+                    }
+                    let below = self.descendants(&entry.absolute);
+                    found.extend(below.filter(|(_, watch)| !watch.is_user_watch).map(
+                        |(path, watch)| {
+                            WatchPath::from_parts(
+                                path.clone(),
+                                watch.reported_path.clone(),
+                                watch.user_data,
+                            )
+                        },
+                    ));
+                    let below = subtree(&self.unwatched, &entry.absolute);
+                    found.extend(
+                        below
+                            .filter(|path| **path != entry.absolute)
+                            .map(|path| entry.child(path.clone())),
+                    );
+                }
+            }
+            is_changed_dir = false;
+
+            // watch() registers all watches, so call it once, including any watches added before
+            // a walk failed.
+            if self.watches.len() > watch_count
+                && let Err(err) = self.kqueue.watch()
+            {
+                errors.errors.push(map_kqueue_io_error(err));
+            }
+
+            for entry in found {
+                // A watch that is registered after its entry was removed never reports that.
+                if is_gone(&entry.absolute) {
+                    self.unwatched.remove(&entry.absolute);
+                    if self.watches.contains_key(&entry.absolute) {
+                        self.remove_watch(entry.absolute, true).ok();
+                    }
+                    continue;
+                }
+                let kind = if entry.absolute.is_dir() {
+                    CreateKind::Folder
+                } else if entry.absolute.is_file() {
+                    CreateKind::File
+                } else {
+                    CreateKind::Other
+                };
+                let mut event =
+                    Event::new(EventKind::Create(kind)).add_path(entry.requested.clone());
+                if let Some(user_data) = entry.user_data {
+                    event = event.set_user_data(user_data);
+                }
+                created.push(event);
+                // Entries that were created after this directory was read, but before its watch
+                // was registered, are only found by reading it again.
+                if self
+                    .watches
+                    .get(&entry.absolute)
+                    .is_some_and(|watch| watch.is_recursive)
+                {
+                    dirs.push(entry);
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Remembers whether an entry of a recursively watched directory could not be watched.
+    fn note_unwatched(&mut self, path: &Path) {
+        if self.watches.contains_key(path) || std::fs::symlink_metadata(path).is_err() {
+            self.unwatched.remove(path);
+        } else {
+            self.unwatched.insert(path.to_path_buf());
+        }
+    }
+
+    /// The entries of a directory that have no watch, or `None` if it cannot be read.
     fn untracked_entries(
-        &self,
+        &mut self,
         dir: &WatchPath,
         errors: &mut WatchErrors,
-    ) -> Result<Vec<WatchPath>> {
+    ) -> Result<Option<Vec<WatchPath>>> {
         let entries = match std::fs::read_dir(&dir.absolute) {
             Ok(entries) => entries,
             Err(err) => {
@@ -444,14 +514,19 @@ impl EventLoop {
                     Some(&dir.absolute),
                     false,
                 )?;
-                return Ok(Vec::new());
+                return Ok(None);
             }
         };
         let mut paths = Vec::new();
+        let mut gone: HashSet<_> = subtree(&self.unwatched, &dir.absolute)
+            .filter(|path| path.parent().is_some_and(|parent| parent == dir.absolute))
+            .cloned()
+            .collect();
         for entry in entries {
             match entry {
                 Ok(entry) => {
                     let path = entry.path();
+                    gone.remove(&path);
                     if !self.watches.contains_key(&path) {
                         let user_data = recursive_user_watch_ancestor(&path, |ancestor| {
                             self.watches.get(ancestor)
@@ -476,7 +551,8 @@ impl EventLoop {
                 }
             }
         }
-        Ok(paths)
+        self.unwatched.retain(|path| !gone.contains(path));
+        Ok(Some(paths))
     }
 
     fn add_watch(
@@ -655,6 +731,11 @@ impl EventLoop {
             }
         };
         let skip_directory = is_dir && result.is_err();
+        if let Some(path) = &absolute
+            && !(is_user_watch && depth == 0)
+        {
+            self.note_unwatched(path);
+        }
         if let Err(err) = result {
             // WalkDir can yield the root and then a depth-zero error from reading it.
             errors.handle(err, absolute.as_deref(), is_user_watch && depth == 0)?;
@@ -839,6 +920,15 @@ impl EventLoop {
             self.watches.remove(&p);
             self.watch_paths.remove(&p);
         }
+        if !self.unwatched.is_empty() {
+            let below: Vec<_> = subtree(&self.unwatched, path)
+                .filter(|below| !self.watches.contains_key(below.parent().unwrap_or(below)))
+                .cloned()
+                .collect();
+            for p in below {
+                self.unwatched.remove(&p);
+            }
+        }
         for p in reset_list {
             if let Some(watch) = self.watches.get_mut(&p) {
                 watch.is_recursive = watch.user_is_recursive;
@@ -846,6 +936,16 @@ impl EventLoop {
         }
         Ok(())
     }
+}
+
+/// Whether nothing is at `path`, rather than something that cannot be examined.
+fn is_gone(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| {
+        matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    })
 }
 
 /// Spells `path` as the walk of a recursive watch above it does. With a trailing separator, the
@@ -999,7 +1099,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("directory-replaced-by-file");
         std::fs::write(&path, "file").unwrap();
-        let (event_loop, _) = recording_event_loop();
+        let (mut event_loop, _) = recording_event_loop();
         for value in [None, Some(0), Some(u64::MAX)] {
             let dir = WatchPath::from_parts(path.clone(), PathBuf::from("reported-dir"), value);
             let mut errors = WatchErrors::default();
@@ -1007,7 +1107,7 @@ mod tests {
                 event_loop
                     .untracked_entries(&dir, &mut errors)
                     .unwrap()
-                    .is_empty()
+                    .is_none()
             );
             assert_eq!(errors.errors.len(), 1);
             assert_eq!(errors.errors[0].user_data(), value);
@@ -1678,8 +1778,6 @@ mod tests {
         let mut event_loop = test_event_loop()?;
         event_loop.add_watch(WatchPath::new(dir.path(), None)?, true, true)?;
 
-        // The NOTE_WRITE handler reports only the first new entry it finds as created. All new
-        // entries and the contents of new subdirectories still need a watch.
         let first = dir.path().join("first");
         let second = dir.path().join("second");
         let file = dir.path().join("file");
@@ -1722,6 +1820,180 @@ mod tests {
         assert!(event_loop.watches.contains_key(&new));
 
         Ok(())
+    }
+
+    fn created(rx: &std::sync::mpsc::Receiver<Result<Event>>) -> Vec<PathBuf> {
+        let mut created: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| event.kind.is_create())
+            .flat_map(|event| event.paths)
+            .collect();
+        created.sort();
+        created
+    }
+
+    #[test]
+    fn write_reports_every_new_entry() {
+        let dir = testdir();
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+
+        let mut expected: Vec<_> = (0..20)
+            .map(|n| dir.path().join(format!("file{n}")))
+            .collect();
+        for file in &expected {
+            std::fs::write(file, "").unwrap();
+        }
+        event_loop.handle_kqueue();
+        expected.sort();
+        assert_eq!(created(&rx), expected);
+
+        // They are only new once.
+        std::fs::write(dir.path().join("last"), "").unwrap();
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [dir.path().join("last")]);
+    }
+
+    #[test]
+    fn write_reports_what_is_in_a_new_directory() {
+        let dir = testdir();
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), Some(42)).unwrap(), true, true)
+            .unwrap();
+
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join("file"), "").unwrap();
+        std::fs::write(inner.join("file"), "").unwrap();
+        event_loop.handle_kqueue();
+
+        let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+        assert!(events.iter().all(|event| event.user_data() == Some(42)));
+        let position = |path: &Path, kind| {
+            let is_it = |event: &Event| {
+                event.kind == EventKind::Create(kind) && event.paths == [path.to_path_buf()]
+            };
+            assert_eq!(events.iter().filter(|event| is_it(event)).count(), 1);
+            events.iter().position(is_it).unwrap()
+        };
+        // A directory comes before what is in it.
+        let outer_at = position(&outer, CreateKind::Folder);
+        let inner_at = position(&inner, CreateKind::Folder);
+        assert!(outer_at < inner_at);
+        assert!(outer_at < position(&outer.join("file"), CreateKind::File));
+        assert!(inner_at < position(&inner.join("file"), CreateKind::File));
+    }
+
+    #[test]
+    fn entries_without_a_watch_are_reported_once() {
+        let dir = testdir();
+        let fifo = |name: &str| {
+            let path = dir.path().join(name);
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            path
+        };
+        fifo("a-before");
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+
+        let new = fifo("b-new");
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [new.clone()]);
+
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [file.clone()]);
+
+        // Another one of the same name is new.
+        std::fs::remove_file(&new).unwrap();
+        event_loop.handle_kqueue();
+        assert!(created(&rx).is_empty());
+        let new = fifo("b-new");
+        event_loop.handle_kqueue();
+        assert_eq!(created(&rx), [new]);
+
+        // Nothing is remembered about directories that are not watched.
+        assert_eq!(event_loop.unwatched.len(), 2);
+        event_loop.unwatch(dir.path().to_path_buf()).unwrap();
+        assert!(event_loop.unwatched.is_empty());
+    }
+
+    #[test]
+    fn write_without_new_entries_reports_the_directory() {
+        let dir = testdir();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        event_loop.handle_kqueue();
+        let events: Vec<_> = rx.try_iter().map(Result::unwrap).collect();
+        assert!(events.iter().any(|event| {
+            event.kind == EventKind::Modify(ModifyKind::Data(DataChange::Any))
+                && event.paths == [dir.path().to_path_buf()]
+        }));
+    }
+
+    #[test]
+    fn a_replacement_is_created_after_the_removal() {
+        let dir = testdir();
+        let child = dir.path().join("child");
+        let other = dir.path().join("other");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let (mut event_loop, rx) = recording_event_loop();
+        event_loop
+            .add_watch(WatchPath::new(dir.path(), None).unwrap(), true, true)
+            .unwrap();
+
+        std::fs::rename(&other, &child).unwrap();
+        event_loop.handle_kqueue();
+        let kinds: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .filter(|event| event.paths == [child.clone()])
+            .map(|event| event.kind)
+            .filter(|kind| kind.is_create() || kind.is_remove())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::Remove(RemoveKind::Any),
+                EventKind::Create(CreateKind::Folder)
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_of_a_directory_that_became_a_file_are_gone() {
+        let dir = testdir();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let entry = file.join("entry");
+        let (mut event_loop, _rx) = recording_event_loop();
+        let mut errors = WatchErrors::default();
+        event_loop
+            .add_watch_entries(
+                WatchPath::new(&entry, None).unwrap(),
+                true,
+                false,
+                &mut errors,
+            )
+            .unwrap();
+        assert!(errors.errors.is_empty(), "{:?}", errors.errors);
+        assert!(is_gone(&entry));
+        assert!(!is_gone(&file));
     }
 
     // rmdir and mkdir of the same name can arrive in one batch. The scan for new entries has to
@@ -2513,8 +2785,8 @@ mod tests {
         std::fs::rename(&path, &new_path).expect("rename");
 
         rx.wait_ordered([
-            expected(&new_path).create_folder(),
             expected(&path).rename_any(),
+            expected(&new_path).create_folder(),
         ]);
     }
 
