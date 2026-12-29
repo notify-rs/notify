@@ -5,6 +5,12 @@
 - FIX: [macOS] forget the path when `unwatch` fails with `ErrorKind::WatcherStopped`
 - FIX: update the recursive mode when a path is watched again
 - FIX: keep matching renames after unwatching a path below a recursive watch
+- FIX: report the events below a directory under its new path when it is created and renamed, or renamed twice, before delivery
+- FIX: report a new or renamed directory before the files that move into it
+- FIX: report a path that is created again after its file was renamed to an unwatched path
+- FIX: [macOS, BSD] report a file that is renamed to an unwatched path as `RenameMode::From` instead of `RenameMode::Any`
+- FIX: [macOS, BSD] recognise a broken symlink at the new path of a rename
+- FIX: [macOS] report the rename of a file that was created shortly before, instead of a second creation
 
 ## debouncer-full 0.8.0 (2026-11-21)
 
