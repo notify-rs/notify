@@ -249,6 +249,7 @@ pub(super) fn request(
             read_directory_changes_ex: extended.then_some(fail_extended_read),
             event_handler: Arc::new(Mutex::new(event_tx)),
             event_kinds: EventKindMask::ALL,
+            directory_filter: None,
             action_tx,
         }),
     });
@@ -441,6 +442,47 @@ fn masks_filter_mixed_notification_batches_in_both_formats() {
                 .filter(|kind| mask.matches(kind))
                 .collect();
             assert_eq!(received, expected, "extended={extended}, mask={mask:?}");
+        }
+    }
+}
+
+#[test]
+fn events_below_a_directory_that_the_filter_leaves_out_are_dropped() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("target")).unwrap();
+    for extended in [false, true] {
+        let (mut request, events, _) = request(extended);
+        let data = Rc::get_mut(&mut request.data).unwrap();
+        data.dir = dir.path().to_path_buf();
+        data.is_recursive = true;
+        data.directory_filter = Some(DirectoryFilter::new(|path| !path.ends_with("target")));
+        for (name, action, is_reported) in [
+            (r"file", FILE_ACTION_MODIFIED, true),
+            (r"a\b\file", FILE_ACTION_MODIFIED, true),
+            (r"target", FILE_ACTION_REMOVED, true),
+            (r"target", FILE_ACTION_RENAMED_OLD_NAME, true),
+            (r"target", FILE_ACTION_MODIFIED, false),
+            (r"target\file", FILE_ACTION_ADDED, false),
+            (r"a\target\b\file", FILE_ACTION_REMOVED, false),
+        ] {
+            let attributes = if name == "target" {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                0
+            };
+            let encoded: Vec<u16> = name.encode_utf16().collect();
+            let bytes = record(extended, action, attributes, &encoded);
+            for (dst, src) in request.buffer.iter_mut().zip(bytes.chunks(4)) {
+                let mut word = [0; 4];
+                word[..src.len()].copy_from_slice(src);
+                *dst = u32::from_le_bytes(word);
+            }
+            process_notifications(&request, bytes.len() as u32).unwrap();
+            assert_eq!(
+                events.try_iter().count(),
+                usize::from(is_reported),
+                "{name}, action={action}, extended={extended}"
+            );
         }
     }
 }

@@ -72,7 +72,7 @@ impl ScanEventHandler for () {
 use data::{DataBuilder, WatchData};
 mod data {
     use crate::{
-        EventHandler, RecursiveMode,
+        DirectoryFilter, EventHandler, RecursiveMode,
         event::{CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind, RemoveKind},
         paths::{WatchPath, reported_path},
     };
@@ -105,6 +105,7 @@ mod data {
         emitter: EventEmitter,
         scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,
         compare_contents: bool,
+        directory_filter: Option<DirectoryFilter>,
 
         // current timestamp for building Data.
         now: Instant,
@@ -116,6 +117,7 @@ mod data {
             compare_content: bool,
             scan_emitter: Option<G>,
             event_kinds: EventKindMask,
+            directory_filter: Option<DirectoryFilter>,
         ) -> Self
         where
             F: EventHandler,
@@ -134,6 +136,7 @@ mod data {
                 emitter: EventEmitter::new(event_handler, event_kinds),
                 scan_emitter,
                 compare_contents: compare_content,
+                directory_filter,
                 now: Instant::now(),
             }
         }
@@ -315,11 +318,8 @@ mod data {
             // so we can use single logic to do the both file & dir's jobs.
             //
             // See: https://docs.rs/walkdir/2.0.1/walkdir/struct.WalkDir.html#method.new
-            WalkDir::new(root.clone())
-                .follow_links(follow_symlinks)
-                .max_depth(Self::dir_scan_depth(is_recursive))
-                .into_iter()
-                .filter_map(move |entry_res| {
+            Self::walk(data_builder, &root, is_recursive, follow_symlinks).filter_map(
+                move |(entry_res, is_left_out)| {
                     let entry = match entry_res {
                         Ok(entry) => entry,
                         Err(err) => {
@@ -358,7 +358,11 @@ mod data {
                                 }
                             }
                             let meta_path = MetaPath::from_parts_unchecked(path, metadata);
-                            let data_path = data_builder.build_path_data(&meta_path);
+                            let mut data_path = data_builder.build_path_data(&meta_path);
+                            if is_left_out {
+                                // It changes with the entries of the directory.
+                                data_path.mtime = 0;
+                            }
 
                             Some((meta_path.into_path(), data_path))
                         }
@@ -370,7 +374,54 @@ mod data {
                             None
                         }
                     }
-                })
+                },
+            )
+        }
+
+        /// Walks `root`, without entering the directories that the filter leaves out. Returns
+        /// whether each entry is such a directory.
+        fn walk<'a>(
+            data_builder: &'a DataBuilder,
+            root: &Path,
+            is_recursive: bool,
+            follow_symlinks: bool,
+        ) -> impl Iterator<Item = (walkdir::Result<walkdir::DirEntry>, bool)> + use<'a> {
+            let mut walk = WalkDir::new(root)
+                .follow_links(follow_symlinks)
+                .max_depth(Self::dir_scan_depth(is_recursive))
+                .into_iter();
+            // A watch that isn't recursive enters no directory below the root, so it asks nothing.
+            let filter = data_builder
+                .directory_filter
+                .as_ref()
+                .filter(|_| is_recursive);
+            let leaves_out = move |path: &Path| filter.is_some_and(|filter| !filter.accepts(path));
+
+            std::iter::from_fn(move || {
+                loop {
+                    let entry = walk.next()?;
+                    let is_left_out = match &entry {
+                        // The root is never left out, because the user asked for it.
+                        Ok(entry) => {
+                            entry.depth() > 0
+                                && entry.file_type().is_dir()
+                                && leaves_out(entry.path())
+                        }
+                        // The walk fails on a link that loops before the filter can leave it out.
+                        Err(err) if err.loop_ancestor().is_some() => {
+                            if err.path().is_some_and(leaves_out) {
+                                continue;
+                            }
+                            false
+                        }
+                        Err(_) => false,
+                    };
+                    if is_left_out {
+                        walk.skip_current_dir();
+                    }
+                    return Some((entry, is_left_out));
+                }
+            })
         }
 
         /// Spells the path of a failed entry as the watch does. The walk already does so when
@@ -694,6 +745,7 @@ impl PollWatcher {
             config.compare_contents(),
             scan_callback,
             config.event_kinds(),
+            config.directory_filter().cloned(),
         );
 
         let (tx, rx) = unbounded::<PollMessage>();
@@ -1503,6 +1555,108 @@ mod tests {
         );
 
         rx.wait_unordered([expected(&overwritten_file).modify_data_any()]);
+    }
+
+    /// Watches `root` with a filter that leaves out every `target`. Only polls when asked to.
+    fn watch_without_targets(
+        root: &Path,
+        mode: RecursiveMode,
+    ) -> (PollWatcher, mpsc::Receiver<crate::Result<Event>>) {
+        let (tx, rx) = mpsc::channel();
+        let filter = crate::DirectoryFilter::new(|path| !path.ends_with("target"));
+        let config = Config::default()
+            .with_manual_polling()
+            .with_directory_filter(filter);
+        let mut watcher = PollWatcher::new(tx, config).unwrap();
+        watcher.watch(root, mode).unwrap();
+        (watcher, rx)
+    }
+
+    /// Polls once, and returns the paths and kinds of the events, sorted by path.
+    fn poll_events(
+        watcher: &PollWatcher,
+        rx: &mpsc::Receiver<crate::Result<Event>>,
+    ) -> Vec<(std::path::PathBuf, EventKind)> {
+        watcher.poll_blocking().unwrap();
+        let mut events: Vec<_> = rx
+            .try_iter()
+            .map(Result::unwrap)
+            .map(|event| (event.paths[0].clone(), event.kind))
+            // The second in which a directory changed decides whether this is reported.
+            .filter(|(path, kind)| path.ends_with("target") || !kind.is_modify())
+            .collect();
+        events.sort_by(|a, b| a.0.cmp(&b.0));
+        events
+    }
+
+    /// Makes the next change in the directory at `path` change its modification time by seconds.
+    #[cfg(unix)]
+    fn set_old_mtime(path: &Path) {
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::open(path).unwrap().set_modified(old).unwrap();
+    }
+
+    #[test]
+    fn directories_that_the_filter_leaves_out_are_not_scanned() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        // The root has a name that's left out, which only matters below it.
+        let root = tmpdir.path().join("target");
+        let target = root.join("target");
+        fs::create_dir_all(target.join("debug")).unwrap();
+        #[cfg(unix)]
+        set_old_mtime(&target);
+        let (watcher, rx) = watch_without_targets(&root, RecursiveMode::Recursive);
+
+        let new = root.join("new");
+        fs::write(target.join("file"), "").unwrap();
+        fs::write(target.join("debug/file"), "").unwrap();
+        fs::create_dir_all(new.join("target/below")).unwrap();
+        fs::write(new.join("file"), "").unwrap();
+        let folder = EventKind::Create(CreateKind::Folder);
+        let file = EventKind::Create(CreateKind::File);
+        assert_eq!(
+            poll_events(&watcher, &rx),
+            [
+                (new.clone(), folder),
+                (new.join("file"), file),
+                (new.join("target"), folder),
+            ]
+        );
+
+        fs::remove_dir_all(&target).unwrap();
+        assert_eq!(
+            poll_events(&watcher, &rx),
+            [(target, EventKind::Remove(RemoveKind::Folder))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_recursive_watch_does_not_use_the_filter() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let target = tmpdir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        set_old_mtime(&target);
+        let (watcher, rx) = watch_without_targets(tmpdir.path(), RecursiveMode::NonRecursive);
+
+        fs::write(target.join("file"), "").unwrap();
+        assert_eq!(
+            poll_events(&watcher, &rx),
+            [(
+                target,
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_the_filter_leaves_out_is_not_reported_as_a_loop() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(tmpdir.path(), tmpdir.path().join("target")).unwrap();
+        let (watcher, rx) = watch_without_targets(tmpdir.path(), RecursiveMode::Recursive);
+
+        assert_eq!(poll_events(&watcher, &rx), []);
     }
 
     #[test]

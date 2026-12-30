@@ -2,6 +2,7 @@
 
 ## unreleased
 
+- FEATURE: add `Config::with_directory_filter` to leave out directories below recursive watches, such as `node_modules`; inotify, kqueue and polling don't watch or read them
 - FEATURE: [macOS] add `ErrorKind::WatcherStopped` for a failed change that also stopped the existing watches
 - FIX: [poll] report scan errors with the path as it was watched, such as a relative root
 - FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]

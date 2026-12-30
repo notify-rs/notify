@@ -2,7 +2,11 @@
 
 use notify_types::event::EventKindMask;
 use std::{
+    fmt,
+    hash::{Hash, Hasher},
+    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -79,6 +83,9 @@ pub struct Config {
 
     /// See [Config::with_fsevent_latency]
     fsevent_latency: Duration,
+
+    /// See [Config::with_directory_filter]
+    directory_filter: Option<DirectoryFilter>,
 }
 
 impl Config {
@@ -261,6 +268,53 @@ impl Config {
     pub fn fsevent_latency(&self) -> Duration {
         self.fsevent_latency
     }
+
+    /// Choose which directories recursive watches enter, for example to leave out build output or
+    /// dependencies.
+    ///
+    /// The filter is given the absolute path of a directory below a recursive watch. It must return
+    /// `true` to watch the directory and what's in it, or `false` to leave out everything below it.
+    /// The creation, removal and renaming of the directory itself are reported either way.
+    ///
+    /// The filter should be fast. Paths passed to [`Watcher::watch`](crate::Watcher::watch) are always
+    /// watched, whatever is returned here.
+    ///
+    /// With inotify, kqueue, and [`PollWatcher`](crate::PollWatcher), directories that are left out
+    /// aren't read, which makes adding a watch on a large tree faster and uses fewer inotify watches
+    /// or file descriptors. FSEvents and Windows always watch the whole tree, so there Notify drops
+    /// the events instead.
+    ///
+    /// The filter can change its answer for a directory. When that takes effect depends on the
+    /// backend:
+    ///
+    /// - inotify and kqueue call the filter when they find a directory. Watch the path again to
+    ///   enter directories that were left out before, or unwatch it first to also leave out
+    ///   directories that were entered before.
+    /// - `PollWatcher` calls it in every scan, and reports what's in the directory as created or
+    ///   removed when the answer changes.
+    /// - FSEvents and Windows call it for every event.
+    ///
+    /// The filter can't be replaced during runtime. By default, every directory is entered.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use notify::{Config, DirectoryFilter};
+    ///
+    /// let config = Config::default()
+    ///     .with_directory_filter(DirectoryFilter::new(|path| !path.ends_with("node_modules")));
+    /// ```
+    #[must_use]
+    pub fn with_directory_filter(mut self, filter: DirectoryFilter) -> Self {
+        self.directory_filter = Some(filter);
+        self
+    }
+
+    /// Returns current setting
+    #[must_use]
+    pub fn directory_filter(&self) -> Option<&DirectoryFilter> {
+        self.directory_filter.as_ref()
+    }
 }
 
 impl Default for Config {
@@ -275,9 +329,73 @@ impl Default for Config {
             windows_path_separator_style: WindowsPathSeparatorStyle::Auto,
             windows_extended_information: false,
             fsevent_latency: Duration::ZERO,
+            directory_filter: None,
         }
     }
 }
+
+/// Decides which directories a recursive watch enters. See [`Config::with_directory_filter`].
+#[derive(Clone)]
+pub struct DirectoryFilter(Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl DirectoryFilter {
+    /// Creates a filter from a function that returns `false` for the directories to leave out.
+    #[must_use]
+    pub fn new(accepts: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(accepts))
+    }
+
+    /// Returns whether a recursive watch enters the directory at `path`, an absolute path.
+    ///
+    /// This is for implementing backends. Only call it for directories found below a watched path:
+    /// paths passed to [`Watcher::watch`](crate::Watcher::watch) must always be watched.
+    #[must_use]
+    pub fn accepts(&self, path: &Path) -> bool {
+        (self.0)(path)
+    }
+
+    /// Returns whether a recursive watch of `root`, an absolute path, enters every directory between
+    /// `root` and `relative`, a path relative to it.
+    ///
+    /// This is for implementing backends that get events for the whole tree. They should drop an
+    /// event if this returns `false` for its path. Neither `root` nor the path itself is checked.
+    #[must_use]
+    pub fn accepts_parents(&self, root: &Path, relative: &Path) -> bool {
+        let mut path = root.to_path_buf();
+        relative
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .all(|name| {
+                path.push(name);
+                self.accepts(&path)
+            })
+    }
+}
+
+impl fmt::Debug for DirectoryFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectoryFilter").finish_non_exhaustive()
+    }
+}
+
+/// A filter is only equal to its clones.
+impl PartialEq for DirectoryFilter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DirectoryFilter {}
+
+impl Hash for DirectoryFilter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).cast::<()>().hash(state);
+    }
+}
+
+impl UnwindSafe for DirectoryFilter {}
+impl RefUnwindSafe for DirectoryFilter {}
 
 /// Single watch backend configuration
 ///
@@ -461,6 +579,59 @@ mod tests {
             config.event_kinds(),
             EventKindMask::ALL - EventKindMask::ACCESS_CLOSE_NOWRITE
         );
+    }
+
+    #[test]
+    fn a_config_with_a_filter_is_equal_to_its_clones() {
+        fn hash(config: &Config) -> u64 {
+            let mut hasher = std::hash::DefaultHasher::new();
+            config.hash(&mut hasher);
+            hasher.finish()
+        }
+        let with_filter =
+            || Config::default().with_directory_filter(DirectoryFilter::new(|_| true));
+
+        let config = with_filter();
+        assert_eq!(config, config.clone());
+        assert_eq!(hash(&config), hash(&config.clone()));
+        assert_ne!(config, with_filter());
+        assert_ne!(config, Config::default());
+    }
+
+    #[test]
+    fn a_filter_is_asked_about_each_directory_until_it_leaves_one_out() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let filter = DirectoryFilter::new({
+            let asked = asked.clone();
+            move |path| {
+                asked.lock().unwrap().push(path.to_path_buf());
+                !path.ends_with("target")
+            }
+        });
+        let root = Path::new("root").join("target");
+        let check = |relative: &[&str], accepts, directories: &[&[&str]]| {
+            let relative: PathBuf = relative.iter().collect();
+            assert_eq!(filter.accepts_parents(&root, &relative), accepts);
+            let directories: Vec<_> = directories
+                .iter()
+                .map(|names| root.join(names.iter().collect::<PathBuf>()))
+                .collect();
+            assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), directories);
+        };
+        check(&[], true, &[]);
+        check(&["target"], true, &[]);
+        check(&["a", "b", "file"], true, &[&["a"], &["a", "b"]]);
+        check(
+            &["a", "target", "b", "file"],
+            false,
+            &[&["a"], &["a", "target"]],
+        );
+    }
+
+    #[test]
+    fn config_is_unwind_safe() {
+        fn check<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+        check::<Config>();
     }
 
     #[test]

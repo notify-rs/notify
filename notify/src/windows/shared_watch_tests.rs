@@ -16,6 +16,7 @@ fn server(extended: bool) -> (ReadDirectoryChangesServer, mpsc::Receiver<Result<
             rx,
             event_handler: Arc::new(Mutex::new(event_tx)),
             event_kinds: EventKindMask::ALL,
+            directory_filter: None,
             cmd_tx,
             watches: HashMap::new(),
             directories: HashMap::new(),

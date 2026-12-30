@@ -6,8 +6,8 @@
 
 use super::event::*;
 use super::{
-    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, WatchedPath,
-    Watcher,
+    Config, DirectoryFilter, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result,
+    WatchedPath, Watcher,
 };
 use crate::paths::{WatchPath, absolute_path, reported_path};
 use crate::walk::{
@@ -20,7 +20,7 @@ use crate::walk::{
 use crate::{Receiver, Sender, unbounded};
 use kqueue::{EventData, EventFilter, FilterFlag, Ident};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::metadata;
+use std::fs::{metadata, symlink_metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
@@ -50,6 +50,7 @@ struct EventLoop {
     /// without scanning every watch.
     watch_paths: BTreeSet<PathBuf>,
     follow_symlinks: bool,
+    directory_filter: Option<DirectoryFilter>,
     event_kinds: EventKindMask,
 }
 
@@ -97,8 +98,7 @@ impl EventLoop {
     pub fn new(
         kqueue: kqueue::Watcher,
         event_handler: Box<dyn EventHandler>,
-        follow_symlinks: bool,
-        event_kinds: EventKindMask,
+        config: &Config,
     ) -> Result<Self> {
         let (event_loop_tx, event_loop_rx) = unbounded::<EventLoopMsg>();
         let poll = mio::Poll::new()?;
@@ -120,8 +120,9 @@ impl EventLoop {
             event_handler,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
-            follow_symlinks,
-            event_kinds,
+            follow_symlinks: config.follow_symlinks(),
+            directory_filter: config.directory_filter().cloned(),
+            event_kinds: config.event_kinds(),
         };
         Ok(event_loop)
     }
@@ -230,6 +231,18 @@ impl EventLoop {
                 } => {
                     let path = PathBuf::from(path);
                     let watch = self.watches.get(&path);
+                    // What changes in a directory that is left out changes the directory too.
+                    if matches!(
+                        data,
+                        kqueue::Vnode::Write
+                            | kqueue::Vnode::Extend
+                            | kqueue::Vnode::Truncate
+                            | kqueue::Vnode::Link
+                    ) && watch.is_some_and(|watch| !watch.is_recursive && !watch.is_user_watch)
+                        && self.leaves_out(&path)
+                    {
+                        continue;
+                    }
                     let event_path = watch
                         .map(|watch| watch.reported_path.clone())
                         .unwrap_or_else(|| path.clone());
@@ -559,9 +572,7 @@ impl EventLoop {
                 // before removal so we can rebuild that inherited coverage below.
                 let inherited_recursive_root =
                     if !requested_is_recursive && path_is_dir && watch.is_recursive {
-                        recursive_user_watch_ancestor(&path.absolute, |ancestor| {
-                            self.watches.get(ancestor)
-                        })
+                        self.covering_watch(&path.absolute)
                     } else {
                         None
                     };
@@ -593,6 +604,30 @@ impl EventLoop {
         Ok(self.watches.len() > watch_count)
     }
 
+    /// Returns the recursive user watch above `path` that also watches `path`.
+    ///
+    /// It does when its walk entered the parent, as it does for a new entry.
+    fn covering_watch(&self, path: &Path) -> Option<WatchPath> {
+        self.watches
+            .get(path.parent()?)
+            .filter(|parent| parent.is_recursive)?;
+        recursive_user_watch_ancestor(path, |ancestor| self.watches.get(ancestor))
+    }
+
+    /// Whether `path` is a directory that a recursive watch above it does not enter, because of the
+    /// filter. Its own watch reports when it is removed or renamed.
+    fn leaves_out(&self, path: &Path) -> bool {
+        let Some(filter) = &self.directory_filter else {
+            return false;
+        };
+        let metadata = if self.follow_symlinks {
+            metadata(path)
+        } else {
+            symlink_metadata(path)
+        };
+        metadata.is_ok_and(|metadata| metadata.is_dir()) && !filter.accepts(path)
+    }
+
     fn add_recursive_watch(
         &mut self,
         root: WatchPath,
@@ -614,7 +649,8 @@ impl EventLoop {
         Ok(())
     }
 
-    /// Add one walk entry, returning whether to skip its directory after a failed registration.
+    /// Add one walk entry, returning whether to skip its directory, because the filter leaves it out
+    /// or after a failed registration.
     fn add_walk_entry(
         &mut self,
         entry: walkdir::Result<walkdir::DirEntry>,
@@ -622,18 +658,40 @@ impl EventLoop {
         is_user_watch: bool,
         errors: &mut WatchErrors,
     ) -> Result<bool> {
-        let (depth, absolute, result, is_dir) = match entry {
+        // The path that a user asked for is never left out.
+        let leaves_out = |path: &Path, depth| {
+            !(is_user_watch && depth == 0)
+                && self
+                    .directory_filter
+                    .as_ref()
+                    .is_some_and(|filter| !filter.accepts(path))
+        };
+        // The walk fails on a link that loops before the filter can leave it out. It has not entered
+        // the link, so skipping a directory now would skip the one that contains the link.
+        let entry = match entry {
+            Err(err)
+                if err.loop_ancestor().is_some()
+                    && err.path().is_some_and(|path| leaves_out(path, err.depth())) =>
+            {
+                Ok((err.depth(), false, true, err.path().unwrap().to_path_buf()))
+            }
+            Err(err) => Err(err),
             Ok(entry) => {
-                let depth = entry.depth();
                 let is_dir = entry.file_type().is_dir();
-                let absolute = entry.into_path();
+                let is_left_out = is_dir && leaves_out(entry.path(), entry.depth());
+                Ok((entry.depth(), is_dir, is_left_out, entry.into_path()))
+            }
+        };
+        let (depth, absolute, result, skip_directory) = match entry {
+            Ok((depth, is_dir, is_left_out, absolute)) => {
                 let path = roots.entry(absolute.clone(), self.watches.get(&absolute));
                 // The watch records whether the walk enters the path: a directory, a link that
                 // the walk follows, or the path that a user asked for. Later decisions rely on
                 // the record, because the path can become unreadable.
-                let is_entered = is_dir || (is_user_watch && depth == 0);
+                let is_entered = (is_dir && !is_left_out) || (is_user_watch && depth == 0);
                 let result = self.add_single_watch(path, is_entered, is_user_watch && depth == 0);
-                (depth, Some(absolute), result, is_dir)
+                let skip_directory = is_dir && (is_left_out || result.is_err());
+                (depth, Some(absolute), result, skip_directory)
             }
             Err(err) => {
                 let depth = err.depth();
@@ -654,7 +712,6 @@ impl EventLoop {
                 (depth, absolute, Err(error), false)
             }
         };
-        let skip_directory = is_dir && result.is_err();
         if let Err(err) = result {
             // WalkDir can yield the root and then a depth-zero error from reading it.
             errors.handle(err, absolute.as_deref(), is_user_watch && depth == 0)?;
@@ -740,16 +797,7 @@ impl EventLoop {
             // A watch that a recursive walk added is part of the recursive watch above it.
             return Err(Error::watch_not_found().add_path(path));
         }
-        // A recursive watch covers `path` when its walk entered the parent, as it does for a new
-        // entry.
-        let root = path
-            .parent()
-            .and_then(|parent| self.watches.get(parent))
-            .filter(|parent| parent.is_recursive)
-            .and_then(|_| {
-                recursive_user_watch_ancestor(&path, |ancestor| self.watches.get(ancestor))
-            });
-        let Some(root) = root else {
+        let Some(root) = self.covering_watch(&path) else {
             return self.remove_watch(path, false);
         };
         let path = walked_path(&path);
@@ -757,15 +805,14 @@ impl EventLoop {
         let is_link =
             |path: &PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
         let (owned, _) = watch_removal_paths(false, self.descendants(&path));
-        if !self.follow_symlinks {
-            // The walk of the recursive watch watches a link but does not enter it.
-            if is_link(&path) {
-                self.remove_descendants(&path, false)?;
-                if let Some(watch) = self.watches.get_mut(&path) {
-                    watch.is_recursive = false;
-                }
+        if (!self.follow_symlinks && is_link(&path)) || self.leaves_out(&path) {
+            // The walk of the recursive watch watches a link that it does not follow, and a
+            // directory that the filter leaves out, but does not enter them.
+            self.remove_descendants(&path, false)?;
+            if let Some(watch) = self.watches.get_mut(&path) {
+                watch.is_recursive = false;
             }
-        } else {
+        } else if self.follow_symlinks {
             // The walk of `path` followed the links to the directories above it. To the walk of
             // the recursive watch, which passes through those directories, such a link is a loop.
             let above: Vec<_> = path
@@ -871,13 +918,9 @@ fn map_kqueue_io_error(error: io::Error) -> Error {
 }
 
 impl KqueueWatcher {
-    fn from_event_handler(
-        event_handler: Box<dyn EventHandler>,
-        follow_symlinks: bool,
-        event_kinds: EventKindMask,
-    ) -> Result<Self> {
+    fn from_event_handler(event_handler: Box<dyn EventHandler>, config: &Config) -> Result<Self> {
         let kqueue = kqueue::Watcher::new()?;
-        let event_loop = EventLoop::new(kqueue, event_handler, follow_symlinks, event_kinds)?;
+        let event_loop = EventLoop::new(kqueue, event_handler, config)?;
         let channel = event_loop.event_loop_tx.clone();
         let waker = event_loop.event_loop_waker.clone();
         event_loop.run()?;
@@ -923,11 +966,7 @@ impl KqueueWatcher {
 impl Watcher for KqueueWatcher {
     /// Create a new watcher.
     fn new<F: EventHandler>(event_handler: F, config: Config) -> Result<Self> {
-        Self::from_event_handler(
-            Box::new(event_handler),
-            config.follow_symlinks(),
-            config.event_kinds(),
-        )
+        Self::from_event_handler(Box::new(event_handler), &config)
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
@@ -977,21 +1016,194 @@ mod tests {
         Ok(EventLoop::new(
             kqueue,
             Box::new(|_| {}),
-            false,
-            EventKindMask::ALL,
+            &Config::default()
+                .with_follow_symlinks(false)
+                .with_event_kinds(EventKindMask::ALL),
         )?)
     }
 
     fn recording_event_loop() -> (EventLoop, std::sync::mpsc::Receiver<Result<Event>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let event_loop = EventLoop::new(
-            kqueue::Watcher::new().unwrap(),
-            Box::new(tx),
-            true,
-            EventKindMask::ALL,
-        )
-        .unwrap();
+        let config = Config::default().with_event_kinds(EventKindMask::ALL);
+        let event_loop =
+            EventLoop::new(kqueue::Watcher::new().unwrap(), Box::new(tx), &config).unwrap();
         (event_loop, rx)
+    }
+
+    /// A tree with `src/file` and `target/debug`, and an event loop that leaves out every `target`.
+    fn tree_with_a_directory_left_out() -> (
+        tempfile::TempDir,
+        PathBuf,
+        EventLoop,
+        std::sync::mpsc::Receiver<Result<Event>>,
+    ) {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let root = tmpdir.path().join("root");
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/file"), "").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let config = Config::default().with_directory_filter(crate::DirectoryFilter::new(|path| {
+            !path.ends_with("target")
+        }));
+        let kqueue = kqueue::Watcher::new().unwrap();
+        let event_loop = EventLoop::new(kqueue, Box::new(tx), &config).unwrap();
+        (tmpdir, root, event_loop, rx)
+    }
+
+    fn watch(event_loop: &mut EventLoop, path: &Path, is_recursive: bool) {
+        event_loop
+            .add_watch(WatchPath::new(path, None).unwrap(), is_recursive, true)
+            .unwrap();
+    }
+
+    /// The watched paths below `root`, and whether what is below each is watched too.
+    fn watched(event_loop: &EventLoop, root: &Path) -> Vec<(String, bool)> {
+        subtree(&event_loop.watch_paths, root)
+            .map(|path| {
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                (name.to_owned(), event_loop.watches[path].is_recursive)
+            })
+            .collect()
+    }
+
+    fn entries<const N: usize>(entries: [(&str, bool); N]) -> [(String, bool); N] {
+        entries.map(|(name, is_recursive)| (name.to_owned(), is_recursive))
+    }
+
+    fn drain_events(
+        event_loop: &mut EventLoop,
+        rx: &std::sync::mpsc::Receiver<Result<Event>>,
+    ) -> Vec<Event> {
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(50));
+            event_loop.handle_kqueue();
+        }
+        rx.try_iter().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn a_directory_left_out_is_reported_but_not_entered() {
+        let (_tmpdir, root, mut event_loop, rx) = tree_with_a_directory_left_out();
+        watch(&mut event_loop, &root, true);
+        assert_eq!(
+            watched(&event_loop, &root),
+            entries([
+                ("", true),
+                ("src", true),
+                ("src/file", false),
+                ("target", false)
+            ])
+        );
+
+        let target = root.join("target");
+        std::fs::write(target.join("file"), "").unwrap();
+        std::fs::create_dir(target.join("new")).unwrap();
+        std::fs::remove_dir(target.join("debug")).unwrap();
+        let events = drain_events(&mut event_loop, &rx);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind
+                    == EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
+            "{events:?}"
+        );
+
+        // A new one is left out too.
+        std::fs::create_dir_all(root.join("src/target/below")).unwrap();
+        let events = drain_events(&mut event_loop, &rx);
+        let new = root.join("src/target");
+        assert!(events.iter().any(|event| event.paths == [new.clone()]));
+        assert_eq!(
+            watched(&event_loop, &root.join("src")),
+            entries([("", true), ("file", false), ("target", false)])
+        );
+
+        std::fs::rename(&target, root.join("kept")).unwrap();
+        let events = drain_events(&mut event_loop, &rx);
+        assert!(events.iter().any(|event| event.paths == [target.clone()]));
+        assert_eq!(
+            watched(&event_loop, &root.join("kept")),
+            entries([("", true), ("file", false), ("new", true)])
+        );
+        assert!(!event_loop.watches.contains_key(&target));
+    }
+
+    #[test]
+    fn a_directory_left_out_is_entered_only_while_the_user_watches_it() {
+        let without = entries([
+            ("", true),
+            ("src", true),
+            ("src/file", false),
+            ("target", false),
+        ]);
+        for is_recursive in [true, false] {
+            for path in ["target", "target/debug"] {
+                let (_tmpdir, root, mut event_loop, _rx) = tree_with_a_directory_left_out();
+                let path = root.join(path);
+                watch(&mut event_loop, &root, true);
+                watch(&mut event_loop, &path, is_recursive);
+                assert_eq!(event_loop.watches[&path].is_recursive, is_recursive);
+                if is_recursive {
+                    std::fs::write(path.join("below"), "").unwrap();
+                    watch(&mut event_loop, &path, true);
+                    assert!(event_loop.watches.contains_key(&path.join("below")));
+                }
+                // The walk of the watch above does not change what the user asked for.
+                watch(&mut event_loop, &root, true);
+                assert_eq!(event_loop.watches[&path].is_recursive, is_recursive);
+
+                event_loop.unwatch(path).unwrap();
+                assert_eq!(watched(&event_loop, &root), without);
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_left_out_can_change_to_a_non_recursive_watch() {
+        for path in ["target", "target/debug"] {
+            let (_tmpdir, root, mut event_loop, rx) = tree_with_a_directory_left_out();
+            let path = root.join(path);
+            std::fs::create_dir(path.join("below")).unwrap();
+            watch(&mut event_loop, &root, true);
+            watch(&mut event_loop, &path, true);
+            watch(&mut event_loop, &path, false);
+            assert_eq!(watched(&event_loop, &path), entries([("", false)]));
+
+            // Its own changes are reported now that the user watches it.
+            std::fs::write(path.join("file"), "").unwrap();
+            let events = drain_events(&mut event_loop, &rx);
+            assert!(
+                events.iter().any(|event| event.kind
+                    == EventKind::Modify(ModifyKind::Data(DataChange::Any))
+                    && event.paths == [path.clone()]),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_that_the_filter_leaves_out_is_not_followed_or_reported_as_a_loop() {
+        let (_tmpdir, root, mut event_loop, rx) = tree_with_a_directory_left_out();
+        std::os::unix::fs::symlink(&root, root.join("src/target")).unwrap();
+        // Directories list their entries in any order, so have some on both sides of the link.
+        for name in ["a", "b", "y", "z"] {
+            std::fs::write(root.join("src").join(name), "").unwrap();
+        }
+        watch(&mut event_loop, &root, true);
+        assert_eq!(
+            watched(&event_loop, &root.join("src")),
+            entries([
+                ("", true),
+                ("a", false),
+                ("b", false),
+                ("file", false),
+                ("target", false),
+                ("y", false),
+                ("z", false),
+            ])
+        );
+        assert!(rx.try_iter().all(|event| event.is_ok()));
     }
 
     #[test]
