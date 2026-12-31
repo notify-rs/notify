@@ -35,8 +35,8 @@
 
 use crate::paths::{absolute_path, reported_path};
 use crate::{
-    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, Sender,
-    WatchedPath, Watcher, unbounded,
+    Config, DirectoryFilter, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result,
+    Sender, WatchedPath, Watcher, unbounded,
 };
 use crate::{PathOp, event::*};
 use objc2_core_foundation as cf;
@@ -103,6 +103,7 @@ pub struct FsEventWatcher {
     // Mirrors `watches` for subtree lookups; paths sort by component.
     watch_paths: BTreeSet<PathBuf>,
     event_kinds: EventKindMask,
+    directory_filter: Option<DirectoryFilter>,
     // Kept across stream replacements and dropped after the final stream is released.
     path_reservation: FseventsPathReservation,
 }
@@ -121,6 +122,8 @@ struct WatchEntry {
 struct WatchInfo {
     is_recursive: bool,
     reported_path: PathBuf,
+    // The path that the user asked for, for the filter. Events have the canonical path instead.
+    absolute_path: PathBuf,
     user_data: Option<u64>,
     // Exclusive lower bound for events at this path and its direct children.
     since: fs::FSEventStreamEventId,
@@ -433,6 +436,7 @@ struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
     recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
     event_kinds: EventKindMask,
+    directory_filter: Option<DirectoryFilter>,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -456,6 +460,7 @@ impl FsEventWatcher {
         event_handler: Arc<Mutex<dyn EventHandler>>,
         event_kinds: EventKindMask,
         latency: cf::CFTimeInterval,
+        directory_filter: Option<DirectoryFilter>,
     ) -> Result<Self> {
         Ok(FsEventWatcher {
             since_when: None,
@@ -468,6 +473,7 @@ impl FsEventWatcher {
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
             event_kinds,
+            directory_filter,
             path_reservation: FseventsPathReservation::new(&ACTIVE_FSEVENTS_PATHS),
         })
     }
@@ -841,6 +847,7 @@ impl FsEventWatcher {
             info: WatchInfo {
                 is_recursive,
                 reported_path: path.to_path_buf(),
+                absolute_path: absolute_path(path)?,
                 user_data: config.user_data(),
                 since,
                 deep_since,
@@ -953,6 +960,7 @@ impl FsEventWatcher {
             event_handler: self.event_handler.clone(),
             recursive_info: recursive_info.clone(),
             event_kinds: self.event_kinds,
+            directory_filter: self.directory_filter.clone(),
             stop_flag: stop_flag.clone(),
         }));
 
@@ -1355,8 +1363,20 @@ unsafe fn callback_impl(
         // Most FSEvents flags produce one Event; move the reported path in that case.
         let mut event_path = Some(reported_path(watch_path, &watch_info.reported_path, path));
         let user_data = watch_info.user_data;
+        // A rescan can concern a watch below a directory that is left out.
+        let filtered = info
+            .directory_filter
+            .as_ref()
+            .filter(|_| !flag.contains(StreamFlags::MUST_SCAN_SUBDIRS))
+            .zip(path.strip_prefix(watch_path).ok())
+            .map(|(filter, relative)| (filter, watch_info.absolute_path.clone(), relative));
         // Do not hold the watch information lock while invoking user code.
         drop(recursive_info);
+        if let Some((filter, root, relative)) = filtered
+            && !filter.accepts_parents(&root, relative)
+        {
+            continue;
+        }
         let single_translated_event = translated_count == 1;
 
         log::trace!("FSEvent: path = `{}`, flag = {:?}", path.display(), flag);
@@ -1401,6 +1421,7 @@ impl Watcher for FsEventWatcher {
             Arc::new(Mutex::new(event_handler)),
             config.event_kinds(),
             config.fsevent_latency().as_secs_f64(),
+            config.directory_filter().cloned(),
         )
     }
 
@@ -1517,6 +1538,7 @@ mod tests {
         WatchInfo {
             is_recursive,
             reported_path: PathBuf::from("/reported"),
+            absolute_path: PathBuf::from("/reported"),
             user_data: None,
             since: 0,
             deep_since: 0,
@@ -2506,6 +2528,15 @@ mod tests {
         recursive_info: HashMap<PathBuf, WatchInfo>,
         events: &[(&[u8], u32, fs::FSEventStreamEventId)],
     ) -> Vec<crate::Result<Event>> {
+        run_callback_with_filter(recursive_info, events, None)
+    }
+
+    /// [`run_callback_with_ids`] for a watcher with a filter.
+    fn run_callback_with_filter(
+        recursive_info: HashMap<PathBuf, WatchInfo>,
+        events: &[(&[u8], u32, fs::FSEventStreamEventId)],
+        directory_filter: Option<DirectoryFilter>,
+    ) -> Vec<crate::Result<Event>> {
         use std::ffi::CString;
         use std::ptr;
 
@@ -2516,6 +2547,7 @@ mod tests {
             event_handler,
             recursive_info: Arc::new(Mutex::new(recursive_info)),
             event_kinds: EventKindMask::ALL,
+            directory_filter,
             stop_flag: Arc::default(),
         });
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
@@ -2553,6 +2585,50 @@ mod tests {
         assert!(res.is_ok(), "callback_impl should not panic");
 
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn events_below_a_directory_that_the_filter_leaves_out_are_dropped() {
+        // The filter gets the path that was asked for, here through a link to `/private/tmp`.
+        let filter = DirectoryFilter::new(|path| {
+            assert!(path.starts_with("/tmp"), "{path:?}");
+            !path.ends_with("target")
+        });
+        let watch = |path: &str, is_recursive| WatchInfo {
+            reported_path: PathBuf::from(path),
+            absolute_path: PathBuf::from(path),
+            ..watch_info(is_recursive)
+        };
+        let recursive_info = HashMap::from([
+            ("/private/tmp/target".into(), watch("/tmp/target", true)),
+            (
+                "/private/tmp/target/target/kept".into(),
+                watch("/tmp/target/target/kept", true),
+            ),
+        ]);
+        let created = (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits();
+        let rescan = StreamFlags::MUST_SCAN_SUBDIRS.bits();
+        for (path, flags, is_reported) in [
+            ("/private/tmp/target/file", created, true),
+            ("/private/tmp/target/a/b/file", created, true),
+            ("/private/tmp/target/target", created, true),
+            ("/private/tmp/target/target/file", created, false),
+            ("/private/tmp/target/a/target/b/file", created, false),
+            ("/private/tmp/target/target/kept/a/file", created, true),
+            (
+                "/private/tmp/target/target/kept/target/file",
+                created,
+                false,
+            ),
+            ("/private/tmp/target/target/x", rescan, true),
+        ] {
+            let events = run_callback_with_filter(
+                recursive_info.clone(),
+                &[(path.as_bytes(), flags, 1)],
+                Some(filter.clone()),
+            );
+            assert_eq!(!events.is_empty(), is_reported, "{path}: {events:?}");
+        }
     }
 
     #[test]
@@ -4033,6 +4109,7 @@ mod tests {
             event_handler,
             recursive_info: Arc::default(),
             event_kinds: EventKindMask::ALL,
+            directory_filter: None,
             stop_flag: handle.stop_flag.clone(),
         });
         // The source owns its context and is released along with the runloop.

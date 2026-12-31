@@ -10,7 +10,8 @@
 use crate::paths::{WatchPath, absolute_path};
 use crate::{BoundSender, Config, Receiver, Sender, bounded, unbounded};
 use crate::{
-    Error, EventHandler, RecursiveMode, Result, WatchedPath, Watcher, WindowsPathSeparatorStyle,
+    DirectoryFilter, Error, EventHandler, RecursiveMode, Result, WatchedPath, Watcher,
+    WindowsPathSeparatorStyle,
 };
 use crate::{WatcherKind, event::*};
 use std::cell::{Cell, RefCell};
@@ -218,6 +219,7 @@ struct ReadData {
     read_directory_changes_ex: Option<ReadDirectoryChangesExFn>,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     event_kinds: EventKindMask,
+    directory_filter: Option<DirectoryFilter>,
     action_tx: Sender<Action>,
 }
 
@@ -269,6 +271,26 @@ impl ReadData {
         });
     }
 
+    /// Whether the filter leaves out what changed. A directory that is left out is still reported,
+    /// but Windows also modifies it when its entries change.
+    fn leaves_out(&self, notification: &Notification) -> bool {
+        let Some(filter) = self.directory_filter.as_ref().filter(|_| self.is_recursive) else {
+            return false;
+        };
+        if !filter.accepts_parents(&self.dir, Path::new(&notification.name)) {
+            return true;
+        }
+        if notification.action != FILE_ACTION_MODIFIED {
+            return false;
+        }
+        let path = self.dir.join(&notification.name);
+        let is_directory = notification.attributes.map_or_else(
+            || path.is_dir(),
+            |attributes| attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+        );
+        is_directory && !filter.accepts(&path)
+    }
+
     fn unwatch(&self) {
         self.stopping.set(true);
         let _ = self.action_tx.send(Action::Unwatch(self.id));
@@ -315,6 +337,7 @@ struct ReadDirectoryChangesServer {
     rx: Receiver<Action>,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     event_kinds: EventKindMask,
+    directory_filter: Option<DirectoryFilter>,
     cmd_tx: Sender<Result<PathBuf>>,
     watches: HashMap<PathBuf, WatchState>,
     directories: HashMap<u64, Rc<ReadData>>,
@@ -328,6 +351,7 @@ impl ReadDirectoryChangesServer {
     fn start(
         event_handler: Arc<Mutex<dyn EventHandler>>,
         event_kinds: EventKindMask,
+        directory_filter: Option<DirectoryFilter>,
         cmd_tx: Sender<Result<PathBuf>>,
         wakeup_sem: Arc<WakeupSem>,
         read_directory_changes_ex: Option<ReadDirectoryChangesExFn>,
@@ -343,6 +367,7 @@ impl ReadDirectoryChangesServer {
                         rx: action_rx,
                         event_handler,
                         event_kinds,
+                        directory_filter,
                         cmd_tx,
                         watches: HashMap::new(),
                         directories: HashMap::new(),
@@ -560,6 +585,7 @@ impl ReadDirectoryChangesServer {
             read_directory_changes_ex: self.read_directory_changes_ex,
             event_handler: self.event_handler.clone(),
             event_kinds: self.event_kinds,
+            directory_filter: self.directory_filter.clone(),
             action_tx: self.tx.clone(),
         });
         let request = Box::new(ReadDirectoryRequest {
@@ -895,6 +921,9 @@ fn dispatch_notifications(
             target,
             notification,
         } = pending?;
+        if data.leaves_out(&notification) {
+            continue;
+        }
         let Some(kind) = notification_kind(&notification, &data.dir) else {
             continue;
         };
@@ -1012,6 +1041,7 @@ impl ReadDirectoryChangesWatcher {
     fn create(
         event_handler: Arc<Mutex<dyn EventHandler>>,
         event_kinds: EventKindMask,
+        directory_filter: Option<DirectoryFilter>,
         windows_path_separator_style: WindowsPathSeparatorStyle,
         read_directory_changes_ex: Option<ReadDirectoryChangesExFn>,
     ) -> Result<ReadDirectoryChangesWatcher> {
@@ -1026,6 +1056,7 @@ impl ReadDirectoryChangesWatcher {
         let action_tx = ReadDirectoryChangesServer::start(
             event_handler,
             event_kinds,
+            directory_filter,
             cmd_tx,
             wakeup_sem.clone(),
             read_directory_changes_ex,
@@ -1105,6 +1136,7 @@ impl Watcher for ReadDirectoryChangesWatcher {
         Self::create(
             event_handler,
             config.event_kinds(),
+            config.directory_filter().cloned(),
             config.windows_path_separator_style(),
             read_directory_changes_ex,
         )

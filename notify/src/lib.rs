@@ -170,6 +170,9 @@
 //! features (or enable `macos_fsevent`) and do not enable `macos_kqueue`. Enabling `macos_kqueue`
 //! also changes [`RecommendedWatcher`] to kqueue, even when `macos_fsevent` is enabled.
 //!
+//! To use fewer descriptors, leave out directories that you don't need with
+//! [`Config::with_directory_filter`].
+//!
 //! During a recursive kqueue watch, missing children are skipped. Other child errors, such as
 //! permission failures or symbolic link cycles, are sent to the event handler while the walk
 //! continues through the rest of the tree. A successful `watch()` can therefore leave some
@@ -206,6 +209,8 @@
 //! sudo sysctl fs.inotify.max_user_watches=524288 # example number
 //! sudo sysctl -p
 //! ```
+//!
+//! To use fewer watches, leave out directories that you don't need with [`Config::with_directory_filter`].
 //!
 //! Note that the [`PollWatcher`] is not restricted by this limitation, so it may be an alternative if your users can't increase the limit.
 //!
@@ -301,7 +306,8 @@
 #![deny(missing_docs)]
 
 pub use config::{
-    Config, PathOp, RecursiveMode, WatchPathConfig, WatchedPath, WindowsPathSeparatorStyle,
+    Config, DirectoryFilter, PathOp, RecursiveMode, WatchPathConfig, WatchedPath,
+    WindowsPathSeparatorStyle,
 };
 pub use error::{Error, ErrorKind, Result, UpdatePathsError};
 pub use notify_types::event::{self, Event, EventKind, EventKindMask};
@@ -742,8 +748,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        Config, Error, ErrorKind, Event, NullWatcher, PathOp, PollWatcher, RecommendedWatcher,
-        RecursiveMode, Result, StdResult, WatchPathConfig, WatchedPath, Watcher, WatcherKind,
+        Config, DirectoryFilter, Error, ErrorKind, Event, EventKindMask, NullWatcher, PathOp,
+        PollWatcher, RecommendedWatcher, RecursiveMode, Result, StdResult, WatchPathConfig,
+        WatchedPath, Watcher, WatcherKind,
     };
     use crate::test::*;
 
@@ -1115,6 +1122,50 @@ mod tests {
         assert!(watched.contains(&(canonical_or_path(&dir_b), RecursiveMode::NonRecursive)));
 
         Ok(())
+    }
+
+    #[test]
+    fn nothing_below_a_directory_that_the_filter_leaves_out_is_reported() {
+        let tmpdir = testdir();
+        // The root has a name that is left out, which only matters below it.
+        let root = tmpdir.path().join("target");
+        let target = root.join("target");
+        std::fs::create_dir_all(target.join("debug")).expect("create dirs");
+        let filter = DirectoryFilter::new(|path| !path.ends_with("target"));
+        let config = Config::default()
+            .with_event_kinds(EventKindMask::CORE)
+            .with_directory_filter(filter);
+        let (mut watcher, mut rx) = channel_with_config::<RecommendedWatcher>(
+            ChannelConfig::default().with_watcher_config(config),
+        );
+        watcher.watch_recursively(&root);
+
+        std::fs::write(target.join("file"), "").expect("write");
+        std::fs::write(target.join("debug").join("file"), "").expect("write");
+        std::fs::create_dir(target.join("new")).expect("create dir");
+        std::fs::remove_file(target.join("file")).expect("remove");
+        let last = root.join("last");
+        std::fs::write(&last, "").expect("write");
+        for event in rx.iter().take_while(|event| !event.paths.contains(&last)) {
+            // FSEvents can still report that the directory was created just before the watch.
+            if event.kind.is_create() && event.paths == [target.clone()] {
+                continue;
+            }
+            for path in &event.paths {
+                assert!(!path.starts_with(&target), "{event:?}");
+            }
+        }
+
+        // The directory itself is still reported.
+        std::fs::rename(&target, tmpdir.path().join("moved")).expect("rename");
+        assert!(rx.iter().any(|event| event.paths.contains(&target)));
+
+        // It is entered when the user asks for it.
+        std::fs::create_dir(&target).expect("create dir");
+        watcher.watch_recursively(&target);
+        let file = target.join("file");
+        std::fs::write(&file, "").expect("write");
+        assert!(rx.iter().any(|event| event.paths.contains(&file)));
     }
 
     #[test]
