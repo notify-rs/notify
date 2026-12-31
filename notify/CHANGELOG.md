@@ -7,8 +7,10 @@
 - FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]
 - FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
+- DOCS: warn about deadlocks when an event handler blocks or calls its own watcher [#1157]
 
 [#1143]: https://github.com/notify-rs/notify/issues/1143
+[#1157]: https://github.com/notify-rs/notify/pull/1157
 
 ## notify 9.0.1 (2026-12-19)
 
