@@ -67,6 +67,10 @@ cross-platform notify libraries.
 
 Originally created by [Félix Saparelli] and awesome [contributors].
 
+## Sponsors
+
+<a href="https://www.blacksmith.sh/"><img src="https://raw.githubusercontent.com/notify-rs/notify/main/.github/blacksmith.png" alt="CI powered by Blacksmith" width="368"></a>
+
 [Chokidar]: https://github.com/paulmillr/chokidar
 [FileSystemEventSecurity]: https://developer.apple.com/library/mac/documentation/Darwin/Conceptual/FSEvents_ProgGuide/FileSystemEventSecurity/FileSystemEventSecurity.html
 [debouncer-full-docs]: https://docs.rs/notify-debouncer-full/latest/notify_debouncer_full/
