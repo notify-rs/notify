@@ -55,7 +55,7 @@ use std::thread;
 
 bitflags::bitflags! {
     #[repr(C)]
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug)]
     struct StreamFlags: u32 {
         const NONE = fs::kFSEventStreamEventFlagNone;
         const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
@@ -102,6 +102,8 @@ pub struct FsEventWatcher {
     watches: HashMap<PathBuf, WatchEntry>,
     // Mirrors `watches` for subtree lookups; paths sort by component.
     watch_paths: BTreeSet<PathBuf>,
+    // Maps each absolute requested path to the canonical path it is registered under.
+    requested_watches: HashMap<PathBuf, PathBuf>,
     event_kinds: EventKindMask,
     // Kept across stream replacements and dropped after the final stream is released.
     path_reservation: FseventsPathReservation,
@@ -109,17 +111,31 @@ pub struct FsEventWatcher {
 
 // `cf_path` is kept out of `WatchInfo` because `WatchInfo` is shared with the stream
 // context, which must stay `Send + Sync`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct WatchEntry {
-    info: WatchInfo,
+    watches: Vec<WatchInfo>,
     cf_path: cf::CFRetained<cf::CFString>,
     device: u64,
     inode: u64,
 }
 
+impl WatchEntry {
+    fn is_recursive(&self) -> bool {
+        self.watches.iter().any(|info| info.is_recursive)
+    }
+}
+
+struct PreparedWatch {
+    canonical_path: PathBuf,
+    entry: WatchEntry,
+    // Set when re-watching a symlink that previously resolved to a different canonical path.
+    detached: Option<(PathBuf, Option<WatchEntry>)>,
+}
+
 #[derive(Clone, Debug)]
 struct WatchInfo {
     is_recursive: bool,
+    requested_path: PathBuf,
     reported_path: PathBuf,
     user_data: Option<u64>,
     // Exclusive lower bound for events at this path and its direct children.
@@ -196,7 +212,7 @@ struct RunLoopHandle {
     stop_source: cf::CFRetained<cf::CFRunLoopSource>,
     stop_flag: Arc<AtomicBool>,
     thread_handle: thread::JoinHandle<fs::FSEventStreamEventId>,
-    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, Vec<WatchInfo>>>>,
     /// How many descriptors the stream holds, see [`stream_descriptors`].
     descriptors: usize,
     /// The event ID the stream was created to start from.
@@ -431,7 +447,7 @@ fn translate_flags_with(flags: StreamFlags, precise: bool, mut emit: impl FnMut(
 
 struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
-    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, Vec<WatchInfo>>>>,
     event_kinds: EventKindMask,
     stop_flag: Arc<AtomicBool>,
 }
@@ -467,52 +483,110 @@ impl FsEventWatcher {
             runloop: None,
             watches: HashMap::new(),
             watch_paths: BTreeSet::new(),
+            requested_watches: HashMap::new(),
             event_kinds,
             path_reservation: FseventsPathReservation::new(&ACTIVE_FSEVENTS_PATHS),
         })
     }
 
     fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
-        let (canonical_path, previous) = self.append_path(path, config)?;
-        let entry = &self.watches[&canonical_path];
-        let unchanged = previous.as_ref().is_some_and(|previous| {
-            previous.device == entry.device
-                && previous.inode == entry.inode
-                && previous.info.is_recursive == entry.info.is_recursive
+        let prepared = self.prepare_watch(path, config)?;
+        let previous_roots = prepared.detached.as_ref().map(|_| {
+            self.stream_roots()
+                .map(|(path, entry)| (path.clone(), (entry.device, entry.inode)))
+                .collect::<HashMap<_, _>>()
         });
-        if (unchanged || self.is_covered(&canonical_path, entry.device))
-            && let Some(runloop) = &self.runloop
-        {
+        let detached_path = prepared
+            .detached
+            .as_ref()
+            .map(|(old_canonical, _)| old_canonical.clone());
+        let mut replaced = Vec::with_capacity(if prepared.detached.is_some() { 2 } else { 1 });
+        if let Some((old_canonical, detached_entry)) = prepared.detached {
+            let previous = self.set_watch(old_canonical.clone(), detached_entry);
+            replaced.push((old_canonical, previous));
+        }
+        let canonical_path = prepared.canonical_path;
+        let previous = self.set_watch(canonical_path.clone(), Some(prepared.entry));
+        let entry = &self.watches[&canonical_path];
+        let can_skip = match &previous_roots {
+            Some(previous_roots) => {
+                self.stream_roots().count() == previous_roots.len()
+                    && self.stream_roots().all(|(path, entry)| {
+                        previous_roots.get(path) == Some(&(entry.device, entry.inode))
+                    })
+            }
+            None => {
+                let unchanged = previous.as_ref().is_some_and(|previous| {
+                    previous.device == entry.device
+                        && previous.inode == entry.inode
+                        && previous.is_recursive() == entry.is_recursive()
+                });
+                unchanged || self.is_covered(&canonical_path, entry.device)
+            }
+        };
+        replaced.push((canonical_path.clone(), previous));
+
+        if can_skip && let Some(runloop) = &self.runloop {
             // The stream already delivers these events. Update the callback's path
             // representation and recursive mode without rebuilding the stream.
-            runloop
+            let mut recursive_info = runloop
                 .recursive_info
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(canonical_path, entry.info.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(old_canonical) = detached_path {
+                match self.watches.get(&old_canonical) {
+                    Some(old_entry) => {
+                        recursive_info.insert(old_canonical, old_entry.watches.clone());
+                    }
+                    None => {
+                        recursive_info.remove(&old_canonical);
+                    }
+                }
+            }
+            recursive_info.insert(canonical_path, entry.watches.clone());
             return Ok(());
         }
 
         if let Err(err) = self.reserve_roots(self.stream_roots().count()) {
-            self.set_watch(canonical_path, previous);
+            for (path, previous) in replaced.into_iter().rev() {
+                self.set_watch(path, previous);
+            }
             return Err(err.add_path(path.into()));
         }
         self.restart_or_undo(|watcher| {
-            watcher.set_watch(canonical_path, previous);
+            for (path, previous) in replaced.into_iter().rev() {
+                watcher.set_watch(path, previous);
+            }
         })
         .map_err(|err| err.add_path(path.into()))
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
-        let (canonical_path, entry) = self.remove_path(path)?;
-        if self.is_covered(&canonical_path, entry.device)
+        let (requested_path, canonical_path) = self.watched_request(path)?;
+        let next_entry =
+            Self::entry_without_request(&self.watches[&canonical_path], &requested_path);
+        let entry = self
+            .set_watch(canonical_path.clone(), next_entry.clone())
+            .expect("watched entry");
+        let unchanged = self
+            .watches
+            .get(&canonical_path)
+            .is_some_and(|current| current.is_recursive() == entry.is_recursive());
+        if (unchanged || self.is_covered(&canonical_path, entry.device))
             && let Some(runloop) = &self.runloop
         {
-            runloop
+            let mut recursive_info = runloop
                 .recursive_info
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&canonical_path);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match next_entry {
+                Some(remaining) => {
+                    recursive_info.insert(canonical_path, remaining.watches);
+                }
+                None => {
+                    recursive_info.remove(&canonical_path);
+                }
+            }
             return Ok(());
         }
 
@@ -529,7 +603,7 @@ impl FsEventWatcher {
         {
             // Bringing the path back did not help. Remove it, so that paths can be removed until
             // the rest starts.
-            self.set_watch(canonical_path, None);
+            self.set_watch(canonical_path, next_entry);
         }
         result.map_err(|err| err.add_path(path.into()))
     }
@@ -554,40 +628,60 @@ impl FsEventWatcher {
         let mut replaced = Vec::with_capacity(ops.len());
 
         let result = crate::update_paths(ops, |op| {
-            let change = match &op {
-                PathOp::Watch(path, config) => self
-                    .watch_entry(path, config.clone())
-                    .map(|(canonical_path, entry)| (canonical_path, Some(entry))),
-                PathOp::Unwatch(path) => self
-                    .watched_path(path)
-                    .map(|canonical_path| (canonical_path, None)),
-            };
-            let (canonical_path, entry) = match change {
-                Ok(change) => change,
-                Err(err) => return Err((op, err)),
+            let steps = match &op {
+                PathOp::Watch(path, config) => match self.prepare_watch(path, config.clone()) {
+                    Ok(prepared) => {
+                        let mut steps =
+                            Vec::with_capacity(if prepared.detached.is_some() { 2 } else { 1 });
+                        if let Some(detached) = prepared.detached {
+                            steps.push(detached);
+                        }
+                        steps.push((prepared.canonical_path, Some(prepared.entry)));
+                        steps
+                    }
+                    Err(err) => return Err((op, err)),
+                },
+                PathOp::Unwatch(path) => match self.watched_request(path) {
+                    Ok((requested_path, canonical_path)) => {
+                        let next = Self::entry_without_request(
+                            &self.watches[&canonical_path],
+                            &requested_path,
+                        );
+                        vec![(canonical_path, next)]
+                    }
+                    Err(err) => return Err((op, err)),
+                },
             };
 
-            // Only this path's subtree can gain or lose roots. Include descendants
-            // when its recursive coverage changes.
-            let covers = |entry: Option<&WatchEntry>| {
-                entry
-                    .filter(|entry| {
-                        entry.info.is_recursive && !self.is_covered(&canonical_path, entry.device)
-                    })
-                    .map(|entry| entry.device)
-            };
-            let nested = covers(self.watches.get(&canonical_path)) != covers(entry.as_ref());
-            let before = self.roots_at(&canonical_path, nested);
-            let previous = self.set_watch(canonical_path.clone(), entry);
-            let after = self.roots_at(&canonical_path, nested);
-            if let Err(err) = self.reserve_roots(roots + after - before) {
-                self.set_watch(canonical_path, previous);
+            let mut new_roots = roots;
+            let mut op_replaced = Vec::with_capacity(steps.len());
+            for (canonical_path, entry) in steps {
+                // Only this path's subtree can gain or lose roots. Include descendants
+                // when its recursive coverage changes.
+                let covers = |entry: Option<&WatchEntry>| {
+                    entry
+                        .filter(|entry| {
+                            entry.is_recursive() && !self.is_covered(&canonical_path, entry.device)
+                        })
+                        .map(|entry| entry.device)
+                };
+                let nested = covers(self.watches.get(&canonical_path)) != covers(entry.as_ref());
+                let before = self.roots_at(&canonical_path, nested);
+                let previous = self.set_watch(canonical_path.clone(), entry);
+                let after = self.roots_at(&canonical_path, nested);
+                new_roots = new_roots + after - before;
+                op_replaced.push((canonical_path, previous));
+            }
+            if let Err(err) = self.reserve_roots(new_roots) {
+                for (path, previous) in op_replaced.into_iter().rev() {
+                    self.set_watch(path, previous);
+                }
                 let err = err.add_path(op.as_path().into());
                 return Err((op, err));
             }
-            roots = roots + after - before;
+            roots = new_roots;
             applied.push(op);
-            replaced.push((canonical_path, previous));
+            replaced.extend(op_replaced);
             Ok(())
         });
 
@@ -604,7 +698,7 @@ impl FsEventWatcher {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = self
                 .watches
                 .iter()
-                .map(|(path, entry)| (path.clone(), entry.info.clone()))
+                .map(|(path, entry)| (path.clone(), entry.watches.clone()))
                 .collect();
             // Operations that cancelled out may have reserved more than the stream uses.
             self.path_reservation.shrink_to(previous_roots.len());
@@ -758,55 +852,68 @@ impl FsEventWatcher {
         }
     }
 
+    fn entry_without_request(entry: &WatchEntry, requested_path: &Path) -> Option<WatchEntry> {
+        let watches: Vec<_> = entry
+            .watches
+            .iter()
+            .filter(|info| info.requested_path != requested_path)
+            .cloned()
+            .collect();
+        (!watches.is_empty()).then(|| WatchEntry {
+            watches,
+            cf_path: entry.cf_path.clone(),
+            device: entry.device,
+            inode: entry.inode,
+        })
+    }
+
+    #[cfg(test)]
     fn remove_path(&mut self, path: &Path) -> Result<(PathBuf, WatchEntry)> {
-        let path = self.watched_path(path)?;
-        let entry = self.set_watch(path.clone(), None);
+        let (requested_path, canonical_path) = self.watched_request(path)?;
+        let next_entry =
+            Self::entry_without_request(&self.watches[&canonical_path], &requested_path);
+        let entry = self.set_watch(canonical_path.clone(), next_entry);
         entry
-            .map(|entry| (path, entry))
+            .map(|entry| (canonical_path, entry))
             .ok_or_else(Error::watch_not_found)
     }
 
-    /// The path that the watch on `path` is registered under.
-    fn watched_path(&self, path: &Path) -> Result<PathBuf> {
-        let p = path
-            .canonicalize()
-            .ok()
-            .or_else(|| {
-                self.watches
-                    .iter()
-                    .find(|(_, entry)| entry.info.reported_path == path)
-                    .map(|(path, _)| path.clone())
-            })
-            .or_else(|| absolute_path(path).ok())
-            .unwrap_or_else(|| path.to_owned());
-
-        if self.watches.contains_key(&p) {
-            Ok(p)
-        } else {
-            Err(Error::watch_not_found())
+    /// Returns `(requested_path, canonical_path)` for an active watch on `path`.
+    fn watched_request(&self, path: &Path) -> Result<(PathBuf, PathBuf)> {
+        if let Ok(abs) = absolute_path(path)
+            && let Some(canonical_path) = self.requested_watches.get(&abs)
+        {
+            return Ok((abs, canonical_path.clone()));
         }
+        for (canonical_path, entry) in &self.watches {
+            if let Some(info) = entry.watches.iter().find(|info| info.reported_path == path) {
+                return Ok((info.requested_path.clone(), canonical_path.clone()));
+            }
+        }
+        Err(Error::watch_not_found())
     }
 
+    #[cfg(test)]
     fn append_path(
         &mut self,
         path: &Path,
         config: crate::WatchPathConfig,
     ) -> Result<(PathBuf, Option<WatchEntry>)> {
-        let (canonical_path, entry) = self.watch_entry(path, config)?;
-        let previous = self.set_watch(canonical_path.clone(), Some(entry));
-        Ok((canonical_path, previous))
+        let prepared = self.prepare_watch(path, config)?;
+        if let Some((old_canonical, detached_entry)) = prepared.detached {
+            self.set_watch(old_canonical, detached_entry);
+        }
+        let previous = self.set_watch(prepared.canonical_path.clone(), Some(prepared.entry));
+        Ok((prepared.canonical_path, previous))
     }
 
     /// Prepares a watch entry without changing registrations.
     // https://github.com/thibaudgg/rb-fsevent/blob/master/ext/fsevent_watch/main.c
-    fn watch_entry(
-        &self,
-        path: &Path,
-        config: crate::WatchPathConfig,
-    ) -> Result<(PathBuf, WatchEntry)> {
+    fn prepare_watch(&self, path: &Path, config: crate::WatchPathConfig) -> Result<PreparedWatch> {
         if !path.exists() {
             return Err(Error::path_not_found().add_path(path.into()));
         }
+        let requested_path = absolute_path(path)?;
         let canonical_path = path.to_path_buf().canonicalize()?;
         let Some(cf_path) = path_to_cfstring_ref(&canonical_path) else {
             // Most likely the directory was deleted, or permissions changed,
@@ -817,15 +924,31 @@ impl FsEventWatcher {
         let metadata = std::fs::metadata(&canonical_path)?;
         let (device, inode) = (metadata.dev(), metadata.ino());
 
+        let detached = self
+            .requested_watches
+            .get(&requested_path)
+            .filter(|old_canonical| **old_canonical != canonical_path)
+            .map(|old_canonical| {
+                let remaining = self
+                    .watches
+                    .get(old_canonical)
+                    .and_then(|old| Self::entry_without_request(old, &requested_path));
+                (old_canonical.clone(), remaining)
+            });
+
         // Keep queued events when rewatching the same target; only newly added
         // recursive coverage starts at the current ID.
         let is_recursive = config.recursive_mode().is_recursive();
         let now = || unsafe { fs::FSEventsGetCurrentEventId() };
-        let previous = self
-            .watches
-            .get(&canonical_path)
+        let existing = self.watches.get(&canonical_path);
+        let previous = existing
             .filter(|previous| previous.device == device && previous.inode == inode)
-            .map(|previous| &previous.info);
+            .and_then(|previous| {
+                previous
+                    .watches
+                    .iter()
+                    .find(|info| info.requested_path == requested_path)
+            });
         let (since, deep_since) = match previous {
             Some(previous) if previous.is_recursive || !is_recursive => {
                 (previous.since, previous.deep_since)
@@ -837,33 +960,65 @@ impl FsEventWatcher {
             }
         };
 
+        let info = WatchInfo {
+            is_recursive,
+            requested_path: requested_path.clone(),
+            reported_path: path.to_path_buf(),
+            user_data: config.user_data(),
+            since,
+            deep_since,
+        };
+        let mut watches = existing
+            .map(|existing| existing.watches.clone())
+            .unwrap_or_default();
+        if let Some(slot) = watches
+            .iter_mut()
+            .find(|existing| existing.requested_path == requested_path)
+        {
+            *slot = info;
+        } else {
+            watches.push(info);
+        }
+
         let entry = WatchEntry {
-            info: WatchInfo {
-                is_recursive,
-                reported_path: path.to_path_buf(),
-                user_data: config.user_data(),
-                since,
-                deep_since,
-            },
+            watches,
             cf_path,
             device,
             inode,
         };
-        Ok((canonical_path, entry))
+        Ok(PreparedWatch {
+            canonical_path,
+            entry,
+            detached,
+        })
     }
 
-    /// Updates the watch map and path index, returning the previous entry.
+    /// Updates the watch map, path index, and requested-path map, returning the previous entry.
     fn set_watch(&mut self, path: PathBuf, entry: Option<WatchEntry>) -> Option<WatchEntry> {
-        match entry {
+        let previous = match entry {
             Some(entry) => {
                 self.watch_paths.insert(path.clone());
-                self.watches.insert(path, entry)
+                self.watches.insert(path.clone(), entry)
             }
             None => {
                 self.watch_paths.remove(&path);
                 self.watches.remove(&path)
             }
+        };
+        if let Some(previous) = &previous {
+            for info in &previous.watches {
+                if self.requested_watches.get(&info.requested_path) == Some(&path) {
+                    self.requested_watches.remove(&info.requested_path);
+                }
+            }
         }
+        if let Some(current) = self.watches.get(&path) {
+            for info in &current.watches {
+                self.requested_watches
+                    .insert(info.requested_path.clone(), path.clone());
+            }
+        }
+        previous
     }
 
     /// Counts roots at `path`, including descendants only when `nested` is set.
@@ -887,7 +1042,7 @@ impl FsEventWatcher {
         path.ancestors().skip(1).any(|ancestor| {
             self.watches
                 .get(ancestor)
-                .is_some_and(|covering| covering.info.is_recursive && covering.device == device)
+                .is_some_and(|covering| covering.is_recursive() && covering.device == device)
         })
     }
 
@@ -946,7 +1101,7 @@ impl FsEventWatcher {
         let recursive_info = Arc::new(Mutex::new(
             self.watches
                 .iter()
-                .map(|(path, entry)| (path.clone(), entry.info.clone()))
+                .map(|(path, entry)| (path.clone(), entry.watches.clone()))
                 .collect(),
         ));
         let context = Box::into_raw(Box::new(StreamContextInfo {
@@ -1247,31 +1402,40 @@ unsafe extern "C-unwind" fn callback(
 ///
 /// Looks up the path and its ancestors by hash, without scanning all watches.
 fn watch_for<'a>(
-    recursive_info: &'a HashMap<PathBuf, WatchInfo>,
+    recursive_info: &'a HashMap<PathBuf, Vec<WatchInfo>>,
     path: &Path,
     event_id: Option<fs::FSEventStreamEventId>,
-) -> Option<(&'a PathBuf, &'a WatchInfo)> {
+) -> Option<(&'a PathBuf, Vec<&'a WatchInfo>)> {
     let is_after = |since| event_id.is_none_or(|event_id| event_id > since);
-    if let Some(watch) = recursive_info
-        .get_key_value(path)
-        .filter(|(_, watch_info)| is_after(watch_info.since))
-    {
-        return Some(watch);
+    if let Some((watch_path, watches)) = recursive_info.get_key_value(path) {
+        let matching: Vec<_> = watches
+            .iter()
+            .filter(|watch_info| is_after(watch_info.since))
+            .collect();
+        if !matching.is_empty() {
+            return Some((watch_path, matching));
+        }
     }
     path.ancestors()
         .skip(1)
         .enumerate()
         .find_map(|(depth, ancestor)| {
-            let (watch_path, watch_info) = recursive_info.get_key_value(ancestor)?;
-            // Any watch matches its direct children.
-            let since = if depth == 0 {
-                watch_info.since
-            } else if watch_info.is_recursive {
-                watch_info.deep_since
-            } else {
-                return None;
-            };
-            is_after(since).then_some((watch_path, watch_info))
+            let (watch_path, watches) = recursive_info.get_key_value(ancestor)?;
+            let matching: Vec<_> = watches
+                .iter()
+                .filter(|watch_info| {
+                    // Any watch matches its direct children.
+                    let since = if depth == 0 {
+                        watch_info.since
+                    } else if watch_info.is_recursive {
+                        watch_info.deep_since
+                    } else {
+                        return false;
+                    };
+                    is_after(since)
+                })
+                .collect();
+            (!matching.is_empty()).then_some((watch_path, matching))
         })
 }
 
@@ -1315,7 +1479,7 @@ unsafe fn callback_impl(
             .recursive_info
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some((watch_path, watch_info)) = watch_for(&recursive_info, path, event_id) else {
+        let Some((watch_path, matching)) = watch_for(&recursive_info, path, event_id) else {
             // FSEvents reports MustScanSubDirs at an ancestor of the
             // registered watches (often `/` or the common parent). Those
             // paths fail membership, but the recovery notice must still
@@ -1352,45 +1516,55 @@ unsafe fn callback_impl(
         if translated_count == 0 {
             continue;
         }
-        // Most FSEvents flags produce one Event; move the reported path in that case.
-        let mut event_path = Some(reported_path(watch_path, &watch_info.reported_path, path));
-        let user_data = watch_info.user_data;
+        let targets: Vec<_> = matching
+            .into_iter()
+            .map(|watch_info| {
+                (
+                    reported_path(watch_path, &watch_info.reported_path, path),
+                    watch_info.user_data,
+                )
+            })
+            .collect();
         // Do not hold the watch information lock while invoking user code.
         drop(recursive_info);
         let single_translated_event = translated_count == 1;
 
         log::trace!("FSEvent: path = `{}`, flag = {:?}", path.display(), flag);
 
-        translate_flags_with(flag, true, |mut ev| {
-            // Filter events based on EventKindMask before adding the path.
-            if !event_kinds.matches(&ev.kind) {
-                return;
-            }
-            if let Some(user_data) = user_data {
-                ev = ev.set_user_data(user_data);
-            }
-            if single_translated_event {
-                ev.paths
-                    .push(event_path.take().expect("single translated event path"));
-            } else {
-                ev.paths
-                    .push(event_path.as_ref().expect("translated event path").clone());
-            }
+        for (event_path, user_data) in targets {
+            // Most FSEvents flags produce one Event; move the reported path in that case.
+            let mut event_path = Some(event_path);
+            translate_flags_with(flag, true, |mut ev| {
+                // Filter events based on EventKindMask before adding the path.
+                if !event_kinds.matches(&ev.kind) {
+                    return;
+                }
+                if let Some(user_data) = user_data {
+                    ev = ev.set_user_data(user_data);
+                }
+                if single_translated_event {
+                    ev.paths
+                        .push(event_path.take().expect("single translated event path"));
+                } else {
+                    ev.paths
+                        .push(event_path.as_ref().expect("translated event path").clone());
+                }
 
-            let event_handler =
-                event_handler_guard.get_or_insert_with(|| match event_handler_mutex.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
+                let event_handler =
+                    event_handler_guard.get_or_insert_with(|| match event_handler_mutex.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    });
+                // Protect against panicking event handlers, which would otherwise unwind into
+                // the CoreServices callback.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    event_handler.handle_event(Ok(ev));
+                }))
+                .map_err(|_| {
+                    log::error!("panic in FSEvents event handler; dropping event");
                 });
-            // Protect against panicking event handlers, which would otherwise unwind into
-            // the CoreServices callback.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                event_handler.handle_event(Ok(ev));
-            }))
-            .map_err(|_| {
-                log::error!("panic in FSEvents event handler; dropping event");
             });
-        });
+        }
     }
 }
 
@@ -1434,8 +1608,9 @@ impl Watcher for FsEventWatcher {
         // mutate or read this map concurrently.
         Ok(self
             .watches
-            .iter()
-            .map(|(_path, WatchEntry { info, .. })| {
+            .values()
+            .flat_map(|entry| entry.watches.iter())
+            .map(|info| {
                 WatchedPath::new(
                     info.reported_path.clone(),
                     if info.is_recursive {
@@ -1516,6 +1691,7 @@ mod tests {
     fn watch_info(is_recursive: bool) -> WatchInfo {
         WatchInfo {
             is_recursive,
+            requested_path: PathBuf::from("/reported"),
             reported_path: PathBuf::from("/reported"),
             user_data: None,
             since: 0,
@@ -1526,11 +1702,11 @@ mod tests {
     #[test]
     fn watch_for_matches_each_kind_of_watch() {
         let mut recursive_info = HashMap::new();
-        recursive_info.insert(PathBuf::from("/repo"), watch_info(false));
-        recursive_info.insert(PathBuf::from("/repo/src"), watch_info(false));
-        recursive_info.insert(PathBuf::from("/deep"), watch_info(true));
-        recursive_info.insert(PathBuf::from("/deep/inner"), watch_info(false));
-        recursive_info.insert(PathBuf::from("/single/file.txt"), watch_info(false));
+        recursive_info.insert(PathBuf::from("/repo"), vec![watch_info(false)]);
+        recursive_info.insert(PathBuf::from("/repo/src"), vec![watch_info(false)]);
+        recursive_info.insert(PathBuf::from("/deep"), vec![watch_info(true)]);
+        recursive_info.insert(PathBuf::from("/deep/inner"), vec![watch_info(false)]);
+        recursive_info.insert(PathBuf::from("/single/file.txt"), vec![watch_info(false)]);
 
         let cases = [
             // A watched path itself, recursive or not.
@@ -1571,14 +1747,14 @@ mod tests {
         // longest match, which `watch_for` replaces: kept here as the
         // reference it must agree with.
         fn scan<'a>(
-            recursive_info: &'a HashMap<PathBuf, WatchInfo>,
+            recursive_info: &'a HashMap<PathBuf, Vec<WatchInfo>>,
             path: &Path,
         ) -> Option<&'a PathBuf> {
             recursive_info
                 .iter()
-                .filter(|(watch_path, watch_info)| {
+                .filter(|(watch_path, watches)| {
                     path.starts_with(watch_path)
-                        && (watch_info.is_recursive
+                        && (watches.iter().any(|w| w.is_recursive)
                             || path == watch_path.as_path()
                             || path.parent() == Some(watch_path.as_path()))
                 })
@@ -1619,12 +1795,12 @@ mod tests {
         // Every subset of the watches, so each path is judged against watches
         // that are recursive, non-recursive, nested in each other and absent.
         for mask in 0u32..(1 << watches.len()) {
-            let recursive_info: HashMap<PathBuf, WatchInfo> = watches
+            let recursive_info: HashMap<PathBuf, Vec<WatchInfo>> = watches
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| mask & (1 << index) != 0)
                 .map(|(_, &(watch_path, is_recursive))| {
-                    (PathBuf::from(watch_path), watch_info(is_recursive))
+                    (PathBuf::from(watch_path), vec![watch_info(is_recursive)])
                 })
                 .collect();
             for path in paths {
@@ -1872,7 +2048,7 @@ mod tests {
             watcher
                 .append_path(&root, WatchPathConfig::new(mode))
                 .unwrap();
-            let info = &watcher.watches[&root].info;
+            let info = &watcher.watches[&root].watches[0];
             (info.since, info.deep_since)
         };
 
@@ -2043,7 +2219,7 @@ mod tests {
             .recursive_info
             .lock()
             .unwrap();
-        assert!(!recursive_info[&root].is_recursive);
+        assert!(!recursive_info[&root][0].is_recursive);
         assert!(watch_for(&recursive_info, &nested.join("entry"), None).is_none());
         drop(recursive_info);
         resume.send(()).expect("resume runloop");
@@ -2127,7 +2303,7 @@ mod tests {
                 .unwrap()
                 .recursive_info
                 .lock()
-                .unwrap()[&root]
+                .unwrap()[&root][0]
                 .user_data,
             Some(42)
         );
@@ -2142,7 +2318,7 @@ mod tests {
                 .unwrap()
                 .recursive_info
                 .lock()
-                .unwrap()[&root]
+                .unwrap()[&root][0]
                 .user_data,
             None
         );
@@ -2490,7 +2666,7 @@ mod tests {
     /// Invokes `callback_impl` with IDs newer than the watches built by [`watch_info`].
     /// Paths are bytes to support non-UTF-8 names.
     fn run_callback(
-        recursive_info: HashMap<PathBuf, WatchInfo>,
+        recursive_info: HashMap<PathBuf, Vec<WatchInfo>>,
         events: &[(&[u8], u32)],
     ) -> Vec<crate::Result<Event>> {
         let events: Vec<_> = events
@@ -2503,7 +2679,7 @@ mod tests {
 
     /// [`run_callback`] for raw `(path, flags, id)` events.
     fn run_callback_with_ids(
-        recursive_info: HashMap<PathBuf, WatchInfo>,
+        recursive_info: HashMap<PathBuf, Vec<WatchInfo>>,
         events: &[(&[u8], u32, fs::FSEventStreamEventId)],
     ) -> Vec<crate::Result<Event>> {
         use std::ffi::CString;
@@ -2560,17 +2736,17 @@ mod tests {
         let mut recursive_info = HashMap::new();
         recursive_info.insert(
             PathBuf::from("/watched/a"),
-            WatchInfo {
+            vec![WatchInfo {
                 reported_path: PathBuf::from("/watched/a"),
                 ..watch_info(true)
-            },
+            }],
         );
         recursive_info.insert(
             PathBuf::from("/watched/b"),
-            WatchInfo {
+            vec![WatchInfo {
                 reported_path: PathBuf::from("/watched/b"),
                 ..watch_info(false)
-            },
+            }],
         );
 
         let recovery_flags = [
@@ -2630,8 +2806,8 @@ mod tests {
         };
         let recursive_info = HashMap::from([
             // Watched non-recursively at 10 and made recursive at 20.
-            (PathBuf::from("/watched"), watch(1, 10, 20)),
-            (PathBuf::from("/watched/nested"), watch(2, 30, 30)),
+            (PathBuf::from("/watched"), vec![watch(1, 10, 20)]),
+            (PathBuf::from("/watched/nested"), vec![watch(2, 30, 30)]),
         ]);
         let created = (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits();
         // None means the event is dropped; Some identifies the receiving watch.
@@ -2684,8 +2860,8 @@ mod tests {
         let mut info = watch_info(true);
         info.user_data = Some(42);
         let recursive_info = HashMap::from([
-            (PathBuf::from("/watched"), info),
-            (PathBuf::from("/watched/nested"), watch_info(true)),
+            (PathBuf::from("/watched"), vec![info]),
+            (PathBuf::from("/watched/nested"), vec![watch_info(true)]),
         ]);
         let events: Vec<_> = run_callback(
             recursive_info,
@@ -2720,10 +2896,10 @@ mod tests {
         let mut recursive_info = HashMap::new();
         recursive_info.insert(
             PathBuf::from("/tmp"),
-            WatchInfo {
+            vec![WatchInfo {
                 reported_path: PathBuf::from("/tmp"),
                 ..watch_info(true)
-            },
+            }],
         );
 
         let bytes = b"/tmp/\xff";
@@ -2761,10 +2937,10 @@ mod tests {
         let mut recursive_info = HashMap::new();
         recursive_info.insert(
             PathBuf::from("/tmp"),
-            WatchInfo {
+            vec![WatchInfo {
                 reported_path: PathBuf::from("/tmp"),
                 ..watch_info(true)
-            },
+            }],
         );
 
         let events = run_callback(recursive_info, &[(b"/tmp/file".as_slice(), raw_flag)]);
@@ -4063,5 +4239,284 @@ mod tests {
             ),
             "the runloop thread did not stop"
         );
+    }
+
+    #[test]
+    fn retargeted_symlink_reports_distinct_parents_for_old_and_new_targets() {
+        fn edit_and_observe(
+            rx: &mpsc::Receiver<crate::Result<Event>>,
+            real: &Path,
+            reported: &[&Path],
+        ) -> Option<PathBuf> {
+            std::fs::write(real, "new").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                let Ok(event) = rx.recv_timeout(remaining) else {
+                    break;
+                };
+                if let Some(path) = event
+                    .unwrap()
+                    .paths
+                    .into_iter()
+                    .find(|path| reported.contains(&path.as_path()))
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let primary = root.join("primary");
+        let worktree = root.join("worktree");
+        let github = primary.join(".github");
+        let link = worktree.join(".github");
+        std::fs::create_dir_all(&github).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::os::unix::fs::symlink(&github, &link).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut native = FsEventWatcher::new(tx, Config::default()).unwrap();
+        native.watch(&primary, RecursiveMode::NonRecursive).unwrap();
+        native.watch(&github, RecursiveMode::Recursive).unwrap();
+        native
+            .watch(&worktree, RecursiveMode::NonRecursive)
+            .unwrap();
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+
+        let alternate = root.join("alternate");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&alternate, &link).unwrap();
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+
+        let old_file = github.join("retargeted-old");
+        let new_file = alternate.join("retargeted-new");
+        let old_alias = link.join("retargeted-old");
+        let new_alias = link.join("retargeted-new");
+        let old_event = edit_and_observe(&rx, &old_file, &[&old_file, &old_alias])
+            .expect("old physical target edit delivered");
+        let new_event = edit_and_observe(&rx, &new_file, &[&new_file, &new_alias])
+            .expect("new physical target edit delivered");
+
+        assert_eq!(old_event, old_file);
+        assert_eq!(new_event, new_alias);
+        assert_ne!(old_event.parent(), new_event.parent());
+    }
+
+    #[test]
+    fn shared_symlink_watch_delivers_independent_paths_and_user_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut native = FsEventWatcher::new(tx, Config::default()).unwrap();
+        native
+            .watch_with(
+                &target,
+                WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(1),
+            )
+            .unwrap();
+        native
+            .watch_with(
+                &link,
+                WatchPathConfig::new(RecursiveMode::Recursive).with_user_data(2),
+            )
+            .unwrap();
+
+        let file = target.join("shared");
+        std::fs::write(&file, "hello").unwrap();
+        let expected_target = target.join("shared");
+        let expected_link = link.join("shared");
+        let mut seen = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.len() < 2 && Instant::now() < deadline {
+            let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            let event = event.unwrap();
+            if let Some(id) = event.user_data()
+                && (event.paths[0] == expected_target || event.paths[0] == expected_link)
+            {
+                seen.insert((id, event.paths[0].clone()));
+            }
+        }
+        assert_eq!(
+            seen,
+            BTreeSet::from([(1, expected_target), (2, expected_link)])
+        );
+    }
+
+    #[test]
+    fn retargeted_symlink_without_direct_watch_stops_watching_old_target() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        let link = root.join("link");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut native = FsEventWatcher::new(tx, Config::default()).unwrap();
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+        assert_eq!(native.watches.len(), 1);
+        assert_eq!(native.requested_watches.get(&link), Some(&dir_a));
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &link).unwrap();
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+
+        assert_eq!(native.watches.len(), 1);
+        assert!(!native.watches.contains_key(&dir_a));
+        assert!(native.watches.contains_key(&dir_b));
+        assert_eq!(native.requested_watches.get(&link), Some(&dir_b));
+        assert_eq!(native.stream_roots().count(), 1);
+        assert_eq!(
+            native.watched_paths().unwrap(),
+            vec![WatchedPath::new(link.clone(), RecursiveMode::Recursive)]
+        );
+
+        let new_file = dir_b.join("entry");
+        std::fs::write(&new_file, "new").unwrap();
+        let event = wait_for_path(&rx, &link.join("entry"));
+        assert_eq!(event.paths, vec![link.join("entry")]);
+    }
+
+    #[test]
+    fn unwatching_symlink_keeps_direct_watch_on_shared_target() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let alternate = root.join("alternate");
+        let link = root.join("link");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut native = FsEventWatcher::new(tx, Config::default()).unwrap();
+        native.watch(&target, RecursiveMode::Recursive).unwrap();
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+        assert_eq!(native.watched_paths().unwrap().len(), 2);
+
+        // Unwatch before retargeting: direct watch on `target` must remain active.
+        native.unwatch(&link).unwrap();
+        assert_eq!(
+            native.watched_paths().unwrap(),
+            vec![WatchedPath::new(target.clone(), RecursiveMode::Recursive)]
+        );
+        let first = target.join("first");
+        std::fs::write(&first, "1").unwrap();
+        wait_for_path(&rx, &first);
+
+        // Re-watch link, retarget without re-watching, then unwatch link:
+        // must still remove the old registration on `target` and keep `target`'s watch.
+        native.watch(&link, RecursiveMode::Recursive).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&alternate, &link).unwrap();
+        native.unwatch(&link).unwrap();
+        assert_eq!(
+            native.watched_paths().unwrap(),
+            vec![WatchedPath::new(target.clone(), RecursiveMode::Recursive)]
+        );
+        assert!(!native.requested_watches.contains_key(&link));
+        let second = target.join("second");
+        std::fs::write(&second, "2").unwrap();
+        wait_for_path(&rx, &second);
+    }
+
+    #[test]
+    #[ignore = "closes fd 0; run alone with --ignored --test-threads=1"]
+    fn retargeting_symlink_in_update_paths_rolls_back_on_error() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        let link = root.join("link");
+        std::fs::create_dir(&dir_a).unwrap();
+        std::fs::create_dir(&dir_b).unwrap();
+        std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        watcher.watch(&dir_a, RecursiveMode::Recursive).unwrap();
+        watcher.watch(&link, RecursiveMode::Recursive).unwrap();
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &link).unwrap();
+
+        // Force the restart to fail by poisoning dir_a's cf_path so the whole batch rolls back.
+        refuse_watch(&mut watcher, &dir_a);
+        let err = watcher
+            .update_paths(vec![PathOp::watch_recursive(link.clone())])
+            .expect_err("batch restart should fail");
+        assert!(matches!(err.source.kind, ErrorKind::WatcherStopped));
+        assert_eq!(err.remaining.len(), 1);
+        assert_eq!(watcher.watches.len(), 1);
+        assert!(watcher.watches.contains_key(&dir_a));
+        assert!(!watcher.watches.contains_key(&dir_b));
+        assert_eq!(watcher.requested_watches.get(&dir_a), Some(&dir_a));
+        assert_eq!(watcher.requested_watches.get(&link), Some(&dir_a));
+        assert_eq!(watcher.watches[&dir_a].watches.len(), 2);
+        reopen_fd_0();
+    }
+
+    #[test]
+    fn watch_for_handles_mixed_recursive_and_non_recursive_watches_on_same_canonical_path() {
+        let direct = WatchInfo {
+            is_recursive: false,
+            requested_path: PathBuf::from("/shared"),
+            reported_path: PathBuf::from("/shared"),
+            user_data: Some(1),
+            since: 5,
+            deep_since: 5,
+        };
+        let alias = WatchInfo {
+            is_recursive: true,
+            requested_path: PathBuf::from("/alias"),
+            reported_path: PathBuf::from("/alias"),
+            user_data: Some(2),
+            since: 10,
+            deep_since: 20,
+        };
+        let recursive_info = HashMap::from([(PathBuf::from("/shared"), vec![direct, alias])]);
+        let created = (StreamFlags::ITEM_CREATED | StreamFlags::IS_FILE).bits();
+
+        // Direct child at id=8 only matches the older non-recursive watch.
+        let events =
+            run_callback_with_ids(recursive_info.clone(), &[(b"/shared/file", created, 8)]);
+        assert_eq!(events.len(), 1);
+        let ev = events[0].as_ref().unwrap();
+        assert_eq!(ev.user_data(), Some(1));
+        assert_eq!(ev.paths, vec![PathBuf::from("/shared/file")]);
+
+        // Direct child at id=15 matches both watches with their own reported paths.
+        let events =
+            run_callback_with_ids(recursive_info.clone(), &[(b"/shared/file", created, 15)]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_ref().unwrap().user_data(), Some(1));
+        assert_eq!(
+            events[0].as_ref().unwrap().paths,
+            vec![PathBuf::from("/shared/file")]
+        );
+        assert_eq!(events[1].as_ref().unwrap().user_data(), Some(2));
+        assert_eq!(
+            events[1].as_ref().unwrap().paths,
+            vec![PathBuf::from("/alias/file")]
+        );
+
+        // Deep descendant at id=25 only matches the recursive alias watch.
+        let events = run_callback_with_ids(recursive_info, &[(b"/shared/sub/file", created, 25)]);
+        assert_eq!(events.len(), 1);
+        let ev = events[0].as_ref().unwrap();
+        assert_eq!(ev.user_data(), Some(2));
+        assert_eq!(ev.paths, vec![PathBuf::from("/alias/sub/file")]);
     }
 }
