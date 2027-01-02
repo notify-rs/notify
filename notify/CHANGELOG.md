@@ -7,7 +7,9 @@
 - FIX: [macOS] return `WatchStartFailed` when FSEvents cannot create a stream, instead of freeing the stream's context twice and crashing [#1143]
 - FIX: [macOS] keep existing watches when FSEvents cannot start a stream for the changed paths
 - FIX: [macOS] return `MaxFilesWatch` before FSEvents runs out of file descriptors and closes fd 0
+- FIX: [macOS] track FSEvents watches per requested path so aliased and retargeted symlinks report events under their own paths and keep independent watches [#1134]
 
+[#1134]: https://github.com/notify-rs/notify/issues/1134
 [#1143]: https://github.com/notify-rs/notify/issues/1143
 
 ## notify 9.0.1 (2026-12-19)
